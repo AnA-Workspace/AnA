@@ -63,6 +63,7 @@ def test_work_stopwatch():
         page.route_web_socket(re.compile(r"[?&]workspace=stopwatch-fixture"), socket)
         page.goto(f"{BASE}/{SESSION}")
         first = page.locator("[data-tool-active=true]")
+        expect(first.get_by_role("button", name="작업 1회 · 실행 중", exact=True)).to_be_visible()
         expect(first.locator(".lattice-loader__timer")).to_have_text(re.compile(r"2\d\.\ds"))
         send(gap)
         expect(page.get_by_text("Thinking between calls", exact=True)).to_be_visible()
@@ -70,7 +71,7 @@ def test_work_stopwatch():
         send(read_started)
         expect(page.locator("[data-tool-active]")).to_have_count(2)
         work = page.locator("[data-tool-active]").last
-        work.get_by_role("button", name="작업 1회 · 실행 중").click()
+        work.get_by_role("button", name="작업 2회 · 실행 중").click()
         expect(work.locator(".call-chip")).to_have_attribute("data-status", "running")
         send(read_finished)
         expect(work.locator(".call-chip")).to_have_attribute("data-status", "done")
@@ -89,7 +90,7 @@ def test_work_stopwatch():
         historical = {"id": 1, "prompt": "Saved work", "response": "Final answer",
                       "agent": "opencode", "created_at": "2026-12-17T10:00:00Z", "meta": {
                           "duration_ms": 24500,
-                          "blocks": [{"kind": "tool_run", "run": {
+                          "blocks": [{"kind": "reasoning", "text": "Restored thinking"}, {"kind": "tool_run", "run": {
                               "index": 0, "count": 1, "denied": 0, "pending": 0, "last_label": "read_file",
                           }}, {"kind": "text", "text": "Final answer"}],
                       }}
@@ -98,9 +99,12 @@ def test_work_stopwatch():
         page.reload()
         cards = page.locator("[data-tool-active]")
         expect(cards).to_have_count(2)
-        expect(cards.first.get_by_role("button", name="작업 1회")).to_have_attribute("aria-expanded", "false")
+        expect(cards.first.get_by_role("button", name="작업 2회")).to_have_attribute("aria-expanded", "false")
         expect(cards.first.locator(".lattice-loader__timer")).to_have_text("24.5s")
         expect(cards.last.locator(".lattice-loader__timer")).to_have_count(0)
+        historical["meta"]["blocks"][0]["text"] = " \n\t "
+        page.reload()
+        expect(cards.first.get_by_role("button", name="작업 1회", exact=True)).to_be_visible()
         assert not detail_requests
 
 

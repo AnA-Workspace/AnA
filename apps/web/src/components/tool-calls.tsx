@@ -85,7 +85,7 @@ export function ToolCalls({
   // The rows of a restored run, once they have been asked for.
   const [fetched, setFetched] = useState<ToolEvent[] | null>(null);
   const [loadingRows, setLoadingRows] = useState(false);
-  const count = run?.count ?? tools.length;
+  const count = (run?.count ?? tools.length) + (reasoning?.trim() ? 1 : 0);
   const [open, setOpen] = useState(defaultOpen ?? false);
   const elapsed = !active && typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
     ? durationMs / 1000 : undefined;
