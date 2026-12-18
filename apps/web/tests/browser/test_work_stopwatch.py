@@ -56,17 +56,20 @@ def test_work_stopwatch():
                 send({"type": "replay", "frames": [prompt, bash, gap, read_finished, answer]})
             elif len(sockets) == 1:
                 send(prompt)
-                send(bash)
+                send(gap)
 
         page.route(re.compile(r"/(?:threads|workspaces|settings|routing|usage|agents)(/|\?|$)"),
                    lambda route: route.continue_() if route.request.is_navigation_request() else http(route))
         page.route_web_socket(re.compile(r"[?&]workspace=stopwatch-fixture"), socket)
         page.goto(f"{BASE}/{SESSION}")
         first = page.locator("[data-tool-active=true]")
-        expect(first.get_by_role("button", name="작업 1회 · 실행 중", exact=True)).to_be_visible()
+        expect(first.get_by_role("button", name=re.compile("작업"))).to_have_count(0)
+        expect(first).to_contain_text("작업 1회")
+        send(bash)
+        expect(first.get_by_role("button", name="작업 2회 · 실행 중", exact=True)).to_be_visible()
         expect(first.locator(".lattice-loader__timer")).to_have_text(re.compile(r"2\d\.\ds"))
         send(gap)
-        expect(page.get_by_text("Thinking between calls", exact=True)).to_be_visible()
+        expect(page.get_by_text("Thinking between calls", exact=True).last).to_be_visible()
         expect(first.locator(".lattice-loader__timer")).to_have_text(re.compile(r"2\d\.\ds"))
         send(read_started)
         expect(page.locator("[data-tool-active]")).to_have_count(2)

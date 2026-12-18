@@ -85,6 +85,8 @@ export function ToolCalls({
   // The rows of a restored run, once they have been asked for.
   const [fetched, setFetched] = useState<ToolEvent[] | null>(null);
   const [loadingRows, setLoadingRows] = useState(false);
+  const hasTools = (run?.count ?? tools.length) > 0;
+  const Summary = hasTools ? "button" : "div";
   const count = (run?.count ?? tools.length) + (reasoning?.trim() ? 1 : 0);
   const [open, setOpen] = useState(defaultOpen ?? false);
   const elapsed = !active && typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
@@ -128,16 +130,16 @@ export function ToolCalls({
     <>
       <div className="flex min-w-0 flex-col" data-tool-active={active}>
         {reasoning && <Reasoning text={reasoning} streaming={toolActive} />}
-        <button
-          type="button"
-          onClick={toggle}
-          aria-expanded={open}
+        <Summary
+          type={hasTools ? "button" : undefined}
+          onClick={hasTools ? toggle : undefined}
+          aria-expanded={hasTools ? open : undefined}
           aria-label={`작업 ${count}회${active ? " · 실행 중" : ""}`}
-          className="workspace-action workbench-touch flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded-lg py-2 text-left text-base text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+          className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-lg py-2 text-left text-base text-muted-foreground", hasTools && "workspace-action workbench-touch cursor-pointer hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring")}
         >
-          <ChevronDownIcon
+          {hasTools && <ChevronDownIcon
             className={cn("size-4 shrink-0 motion-safe:transition-transform", !open && "-rotate-90")}
-          />
+          />}
           <LatticeLoader
             label={`작업 ${count}회 · 실행 중`}
             doneLabel={`작업 ${count}회`}
@@ -151,13 +153,13 @@ export function ToolCalls({
           />
           {denied > 0 && <span className="shrink-0 text-destructive">거부 {denied}</span>}
           {pending > 0 && <span className="shrink-0">승인 대기 {pending}</span>}
-        </button>
+        </Summary>
 
-        {open && loadingRows && rows.length === 0 && (
+        {hasTools && open && loadingRows && rows.length === 0 && (
           <p className="px-3 py-2 text-sm text-muted-foreground">불러오는 중…</p>
         )}
 
-        {open && (
+        {hasTools && open && (
           <div className="workbench-expand flex max-h-72 min-w-0 flex-col gap-0.5 overflow-y-auto py-1.5">
             {rows.map((tool, index) => {
               const isDeny = tool.verdict === "deny";
