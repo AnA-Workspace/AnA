@@ -4,7 +4,7 @@ from playwright.sync_api import sync_playwright, expect
 repo = dict(name='demo',full_name='owner/demo',clone_url='https://github.com/owner/demo.git',url='https://github.com/owner/demo',description='',private=True,default_branch='main',empty=False)
 existing = dict(id='existing',name='Existing demo',path='/tmp/demo',icon='',branch='main',archived=False)
 with sync_playwright() as p:
-    browser = p.chromium.launch(args=['--enable-unsafe-swiftshader'])
+    browser = p.chromium.launch(executable_path=os.environ.get('ANA_TEST_CHROMIUM'), args=['--enable-unsafe-swiftshader'])
     page = browser.new_page(viewport=dict(width=390,height=1000))
     page.set_default_timeout(12000)
     errors=[]
