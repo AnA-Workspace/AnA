@@ -23,7 +23,6 @@ import { buildDelegation, type DelegationItem } from "@/lib/delegation";
 import { useWorkspaces } from "@/hooks/use-workspaces";
 import { publishWorkspaceChange } from "@/lib/workspace-changes";
 import { publishLiveAgents } from "@/lib/agent-live";
-import { Reasoning } from "@/components/reasoning";
 import { PageShell } from "@/components/page-shell";
 import { TurnStatusLine } from "@/components/turn-status";
 import { Badge } from "@/components/ui/badge";
@@ -170,7 +169,7 @@ export function BlockList({
   const grouped = groupBlocks(blocks);
   // One stopwatch per reply: keep it on the latest work card even when the
   // agent is thinking or writing after its last call.
-  const workIndex = grouped.findLastIndex((block) => block.kind === "tools" || block.kind === "tool_run");
+  const workIndex = grouped.findLastIndex((block) => block.kind === "tools" || block.kind === "tool_run" || (block.kind === "reasoning" && !!block.text.trim()));
   return (
     <>
       {grouped.map((block, index) =>
@@ -197,7 +196,15 @@ export function BlockList({
             loadFullInput={loadFullInput}
           />
         ) : block.kind === "reasoning" ? (
-          <Reasoning key={index} text={block.text} streaming={running && index === grouped.length - 1} />
+          <ToolCalls
+            key={index}
+            tools={[]}
+            reasoning={block.text}
+            active={running && index === workIndex}
+            toolActive={running && index === grouped.length - 1}
+            startedAt={startedAt}
+            durationMs={index === workIndex ? durationMs : undefined}
+          />
         ) : block.kind === "notice" ? (
           // ANA talking about the turn, not an agent talking in it.
           <Marker key={index} variant="separator">
