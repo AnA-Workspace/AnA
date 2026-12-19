@@ -1,4 +1,5 @@
 """A branch as a registered workspace: created, merged, deleted."""
+import os
 import subprocess
 from pathlib import Path
 
@@ -144,6 +145,106 @@ async def test_completed_delegation_commits_merges_and_preserves_turn_history(wo
             (project.id,),
         )).fetchone()
     assert row == ("done", branch.id)
+
+
+async def test_disposable_generated_artifacts_do_not_block_retirement(workspace_pool, repo, tmp_path):
+    (repo / ".gitignore").write_text(
+        "node_modules/\n.next/\n__pycache__/\n.pytest_cache/\n"
+        "*.tsbuildinfo\nnext-env.d.ts\n",
+        encoding="utf-8",
+    )
+    _git("add", ".gitignore", cwd=repo)
+    _git("commit", "-m", "ignore generated artifacts", cwd=repo)
+    project = await create_workspace(workspace_pool, name="proj", path=str(repo))
+    branch = await create_branch(workspace_pool, project_id=project.id, name="worker")
+    path = Path(branch.path)
+    (path / "worker.txt").write_text("done", encoding="utf-8")
+    async with workspace_pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO turns (thread_id, prompt, response, agent, embedding) VALUES (%s, %s, %s, %s, %s)",
+            (branch.id, "do it", "done", "codex", str([0.0] * EMBEDDING_DIMENSIONS)),
+        )
+    assert (await prepare_delegated_branch(workspace_pool, branch.id, "worker")).status == "ready"
+
+    generated = {
+        "apps/web/node_modules/pkg/index.js": "module.exports = {};\n",
+        "apps/web/.next/cache/fetch.js": "cache\n",
+        os.fsdecode(b"apps/web/.next/cache/asset-\xff\n"): "cache\n",
+        "__pycache__/worker.pyc": "bytecode\n",
+        ".pytest_cache/v/cache/nodeids": "[]\n",
+        "apps/web/next-env.d.ts": "/// <reference types=\"next\" />\n",
+        "apps/web/tsconfig.tsbuildinfo": "{}\n",
+        ".agents/skills/demo/__pycache__/helper.pyc": "bytecode\n",
+        ".ana/delegation-running.json": "{}\n",
+    }
+    for relative, content in generated.items():
+        target = path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    (path / "apps/web/node_modules/pkg/escape").symlink_to(outside, target_is_directory=True)
+
+    outcome = await finish_delegated_branch(workspace_pool, branch.id, "worker")
+
+    assert outcome.status == "merged"
+    assert outcome.retired is True
+    assert outcome.retirement_error == ""
+    assert not path.exists()
+    assert _git("branch", "--list", branch.branch, cwd=repo) == ""
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert await get_workspace(workspace_pool, branch.id) is None
+    async with workspace_pool.connection() as conn:
+        row = await (await conn.execute(
+            "SELECT response, meta->>'delegated_branch' FROM turns WHERE thread_id = %s",
+            (project.id,),
+        )).fetchone()
+    assert row == ("done", branch.id)
+
+
+@pytest.mark.parametrize("relative", [".env", "notes/local.txt", " .next/cache.bin", ".next/.git/notes.txt"])
+async def test_unknown_ignored_data_blocks_retirement(workspace_pool, repo, relative):
+    (repo / ".gitignore").write_text(".env\nnotes/\n.next/\n .next/\n", encoding="utf-8")
+    _git("add", ".gitignore", cwd=repo)
+    _git("commit", "-m", "ignore local data and cache", cwd=repo)
+    project = await create_workspace(workspace_pool, name="proj", path=str(repo))
+    branch = await create_branch(workspace_pool, project_id=project.id, name="worker")
+    path = Path(branch.path)
+    unknown = path / relative
+    unknown.parent.mkdir(parents=True, exist_ok=True)
+    unknown.write_text("local data\n", encoding="utf-8")
+    # If Git output is stripped, " .next/cache.bin" looks like this real cache.
+    cache = path / ".next" / "cache.bin"
+    cache.parent.mkdir(exist_ok=True)
+    cache.write_text("generated\n", encoding="utf-8")
+
+    outcome = await finish_delegated_branch(workspace_pool, branch.id, "worker")
+
+    assert not outcome.retired
+    assert "Git이 추적하지 않는 데이터" in (outcome.detail or outcome.retirement_error)
+    assert path.is_dir()
+    assert unknown.read_text(encoding="utf-8") == "local data\n"
+    assert cache.read_text(encoding="utf-8") == "generated\n"
+    assert await get_workspace(workspace_pool, branch.id) is not None
+    assert _git("rev-parse", "--verify", f"refs/heads/{branch.branch}", cwd=repo)
+
+
+async def test_ignored_fifo_blocks_retirement(workspace_pool, repo):
+    (repo / ".gitignore").write_text(".next/\n", encoding="utf-8")
+    _git("add", ".gitignore", cwd=repo)
+    _git("commit", "-m", "ignore cache", cwd=repo)
+    project = await create_workspace(workspace_pool, name="proj", path=str(repo))
+    branch = await create_branch(workspace_pool, project_id=project.id, name="worker")
+    fifo = Path(branch.path) / ".next" / "pipe"
+    fifo.parent.mkdir()
+    os.mkfifo(fifo)
+
+    outcome = await finish_delegated_branch(workspace_pool, branch.id, "worker")
+
+    assert not outcome.retired
+    assert "Git이 추적하지 않는 데이터" in outcome.retirement_error
+    assert fifo.is_fifo()
 
 
 async def test_dirty_origin_is_committed_into_the_worker_branch(workspace_pool, repo):

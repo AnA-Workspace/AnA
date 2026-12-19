@@ -6,6 +6,8 @@ both, so "create a branch" means one checkout and one row, and a half-done
 create leaves neither.
 """
 import contextlib
+import os
+import stat
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -232,6 +234,72 @@ async def finish_delegated_branch(
     return replace(outcome, retired=True)
 
 
+DELEGATION_MARKER = ".ana/delegation-running.json"
+# Ignored paths that builds, tests, and dependency installs routinely leave
+# behind. This is deliberately an allowlist: any other ignored path is data we
+# cannot prove is disposable, so the branch is preserved instead.
+_DISPOSABLE_IGNORED_DIRS = frozenset({
+    "node_modules", "__pycache__", ".next", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache",
+})
+_DISPOSABLE_IGNORED_FILES = frozenset({"next-env.d.ts"})
+_DISPOSABLE_IGNORED_SUFFIXES = (".pyc", ".tsbuildinfo")
+
+
+def _is_disposable_ignored_path(root: Path, relative: str) -> bool:
+    """Whether a Git-reported ignored path is a known disposable artifact.
+
+    The path must stay inside the checkout, no ancestor may be a symlink, and
+    leaf symlinks are classified but never followed (the worktree removal
+    unlinks them without touching their target)."""
+    if not relative or relative.startswith("/") or "\x00" in relative:
+        return False
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    if relative == DELEGATION_MARKER:
+        allowed = True
+    elif any(part in _DISPOSABLE_IGNORED_DIRS for part in parts[:-1]):
+        allowed = True
+    else:
+        name = parts[-1]
+        allowed = name in _DISPOSABLE_IGNORED_FILES or name.endswith(_DISPOSABLE_IGNORED_SUFFIXES)
+    if not allowed:
+        return False
+
+    current = root
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink() or not current.is_dir():
+            return False
+    try:
+        mode = os.lstat(root.joinpath(*parts)).st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
+
+
+def _has_data_git_may_omit(root: Path) -> bool:
+    # Git can skip nested .git metadata and special files even with -z.
+    # Do not let non-forced worktree removal delete them as ignored data.
+    pending = [root]
+    try:
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.lower() == ".git":
+                        if directory != root:
+                            return True
+                    elif entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif not (entry.is_file(follow_symlinks=False) or entry.is_symlink()):
+                        return True
+    except OSError:
+        return True
+    return False
+
+
 async def _retire_delegated_branch(
     pool: AsyncConnectionPool, branch: Workspace, checkout: BranchCheckout, merged_commit: str,
     is_active: Callable[[], bool],
@@ -249,8 +317,14 @@ async def _retire_delegated_branch(
         raise BranchError("작업 브랜치에 병합되지 않았거나 병합 후 변경된 커밋이 있어 보존했습니다.")
     if not await branches.clean_checkout(checkout.path):
         raise BranchError("작업 브랜치에 커밋하지 않은 변경이 있어 보존했습니다.")
-    code, ignored = await worktrees.git("ls-files", "--others", "--ignored", "--exclude-standard", cwd=checkout.path)
-    if code or set(ignored.splitlines()) - {".ana/delegation-running.json"}:
+    code, ignored = await worktrees.git(
+        "ls-files", "--others", "--ignored", "--exclude-standard", "-z", cwd=checkout.path,
+        path_output=True,
+    )
+    ignored_paths = [path for path in ignored.split("\0") if path]
+    root = Path(checkout.path)
+    if (code or any(not _is_disposable_ignored_path(root, path) for path in ignored_paths)
+            or _has_data_git_may_omit(root)):
         raise BranchError("작업 브랜치에 Git이 추적하지 않는 데이터가 있어 보존했습니다.")
 
     async with pool.connection() as conn, conn.transaction():

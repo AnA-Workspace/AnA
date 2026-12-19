@@ -71,7 +71,11 @@ def enabled() -> bool:
 IDENTITY = ("-c", "user.name=AnA", "-c", "user.email=holy9unjinx@gmail.com")
 
 
-async def git(*args: str, cwd: str, separate_stderr: bool = False) -> tuple[int, str]:
+async def git(
+    *args: str, cwd: str, separate_stderr: bool = False, path_output: bool = False,
+) -> tuple[int, str]:
+    # NUL-delimited paths need filesystem decoding and exact whitespace.
+    separate_stderr = separate_stderr or path_output
     process = await asyncio.create_subprocess_exec(
         "git",
         *args,
@@ -88,6 +92,8 @@ async def git(*args: str, cwd: str, separate_stderr: bool = False) -> tuple[int,
         return 124, "git timed out"
     if separate_stderr and process.returncode and error:
         output += b"\n" + error
+    if path_output:
+        return process.returncode or 0, os.fsdecode(output)
     return process.returncode or 0, output.decode("utf-8", errors="replace").strip()
 
 

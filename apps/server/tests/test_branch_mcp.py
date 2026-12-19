@@ -433,6 +433,16 @@ def test_lead_defaults_to_retirement_for_tracked_workers(client, tmp_path, works
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text('{"result": {"status": "done"}}', encoding="utf-8")
 
+    # Exercise default retirement with ignored build artifacts in the checkout.
+    cache = path / "apps/web/node_modules/pkg/index.js"
+    cache.parent.mkdir(parents=True)
+    cache.write_text("generated", encoding="utf-8")
+    exclude = Path(_git("rev-parse", "--git-path", "info/exclude", cwd=path))
+    if not exclude.is_absolute():
+        exclude = path / exclude
+    with exclude.open("a") as stream:
+        stream.write("\nnode_modules/\n")
+
     token = _token_for(client, project.id)
     task = {
         "workspace_id": branch.id, "status": "integrated" if already_integrated else "done",
