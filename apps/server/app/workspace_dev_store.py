@@ -48,7 +48,8 @@ async def recent_activity(pool, workspace_id: str) -> list[dict]:
 async def persist_task(pool, thread_id: str, client_id: str, task: dict) -> None:
     payload = {key: task[key] for key in (
         "id", "title", "status", "agent", "model", "workspace_id", "branch",
-        "error", "merge", "verification",
+        "error", "merge", "verification", "commit", "base_commit", "worker_base_commit",
+        "execution", "preparation",
     ) if key in task}
     async with pool.connection() as conn:
         await conn.execute(

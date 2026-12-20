@@ -161,7 +161,7 @@ class ProjectCoordinator:
         }
         return "[PROJECT STATE]\n" + json.dumps(snapshot, ensure_ascii=False)
 
-    async def add_task(self, task_id, title, prompt, goal_id, needs, priority):
+    async def add_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify=""):
         await self.load()
         goal = self.state["goals"].get(goal_id)
         if goal is None or goal["status"] != "active":
@@ -175,6 +175,13 @@ class ProjectCoordinator:
         for need in needs:
             if need not in self.state["tasks"]:
                 raise ValueError(f"알 수 없는 선행 작업: {need}")
+        previous = [t for t in self.state["tasks"].values() if workspace_id and t.get("workspace_id") == workspace_id]
+        if any(t["status"] in ("running", "queued", "waiting") for t in previous):
+            raise ValueError("이 브랜치의 워커가 아직 실행 중입니다.")
+        if any(t["id"] in needs for t in previous):
+            raise ValueError("재개하는 작업은 같은 브랜치의 이전 작업에 의존할 수 없습니다.")
+        for task in previous:
+            task["status"] = "superseded"
         goal["steps"] += 1
         self.controls[task_id] = WorkerControl()
         self.state["tasks"][task_id] = {
@@ -182,6 +189,10 @@ class ProjectCoordinator:
             "prompt": self.clean(prompt), "needs": needs, "priority": priority,
             "revision": 1, "status": "queued",
         }
+        if workspace_id:
+            self.state["tasks"][task_id]["workspace_id"] = workspace_id
+        if verify:
+            self.state["tasks"][task_id]["verify"] = verify
         await self.save()
 
     async def finish_task(self, task_id, result):
@@ -189,7 +200,8 @@ class ProjectCoordinator:
         if task["status"] == "cancelled":
             result = {**result, "status": "cancelled"}
         task.update({key: result[key] for key in (
-            "status", "workspace_id", "workspace_path", "commit", "verification", "error"
+            "status", "workspace_id", "workspace_path", "branch", "commit", "base_commit",
+            "worker_base_commit", "execution", "verification", "preparation", "error",
         ) if key in result})
         if result.get("revision", task["revision"]) != task["revision"]:
             task["status"] = "superseded"

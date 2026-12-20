@@ -172,6 +172,9 @@ async def run_routed_task(
     control=None,
     project_context: str = "",
     upstream: tuple[dict, ...] = (),
+    checkout_started: Optional[Callable[[dict], Awaitable[None]]] = None,
+    prior_base_commit: str = "",
+    is_resume: bool = False,
 ) -> dict:
     agent_id = f"routed:{task_id or uuid.uuid4().hex[:12]}"
     original_prompt = prompt
@@ -181,6 +184,13 @@ async def run_routed_task(
 
     def current_verifier():
         return verify() if callable(verify) else verify
+
+    def preparation_failure(exc, stage):
+        detail = mask_secrets(str(exc), secrets or [])
+        failure = {"status": "error", "error": f"작업 브랜치 준비 실패: {detail}",
+                   "preparation": {"status": "failed", "stage": stage, "detail": detail}}
+        task.update(failure)
+        return failure
 
     async def run_checked(routes, task, instruction, cwd, **kwargs):
         attempt = 0
@@ -218,11 +228,19 @@ async def run_routed_task(
                 if not worker.done():
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
+            if "preparation" in result:
+                return {**{key: task[key] for key in ("execution", "verification") if key in task}, **result}
+            task["execution"] = result["execution"] = {key: result[key] for key in ("status", "error") if key in result}
             if control is not None:
                 result["revision"] = task["revision"] = revision
             command = current_verifier()
             if result["status"] != "done" or not command:
                 return result
+            check_checkout = kwargs.get("checkout")
+            try:
+                checked_head = await check_checkout() if check_checkout is not None else ""
+            except branches.BranchError as exc:
+                return {**result, **preparation_failure(exc, "integration")}
             check = await verification.verify(command, cwd)
             if control is not None and control.revision != revision:
                 attempt = 0
@@ -230,6 +248,11 @@ async def run_routed_task(
             evidence = {key: mask_secrets(value, secrets or []) if isinstance(value, str) else value
                         for key, value in check.as_dict().items()}
             task["verification"] = result["verification"] = evidence
+            try:
+                if check_checkout is not None and await check_checkout() != checked_head:
+                    raise branches.BranchError("검증 중 작업 커밋이 변경되었습니다.")
+            except branches.BranchError as exc:
+                return {**result, **preparation_failure(exc, "integration")}
             if check.ran and check.passed:
                 return result
             if not check.failed or not check.retryable or attempt >= verification.max_retries():
@@ -291,26 +314,49 @@ async def run_routed_task(
             branch = (await create_task_branch(name or title, branch_name)
                       if branch_name else await create_task_branch(name or title))
         except Exception as exc:
-            error = mask_secrets(str(exc), secrets or [])
-            task.update(status="error", error=error)
+            failure = preparation_failure(exc, "startup")
             await announce()
-            return {"status": "error", "error": f"작업 브랜치를 만들지 못했습니다: {error}"}
-        task.update(branch=branch.branch, workspace_id=branch.id, workspace_path=branch.path)
-        for dependency in upstream:
-            commit = dependency.get("commit")
-            if commit:
+            return failure
+        identity = {"branch": branch.branch, "workspace_id": branch.id, "workspace_path": branch.path}
+        task.update(identity)
+        base_commit = prior_base_commit
+
+        async def checkout():
+            return await branches.checkout_head(branch.path, branch.branch, base_commit=base_commit,
+                                                project=workspace_dir)
+
+        try:
+            base_commit = await checkout()
+            if getattr(branch, "compare_ref", "") and not is_resume:
+                if base_commit != branch.compare_ref:
+                    raise branches.BranchError("새 작업 브랜치의 HEAD가 등록된 기준 커밋과 다릅니다.")
+            identity["base_commit"] = task["base_commit"] = base_commit
+            marker = Path(branch.path) / ".ana" / "delegation-running.json"
+            marker_data = {"origin": thread_id, "title": title, **identity,
+                           "prompt": mask_secrets(original_prompt, secrets or []), "verify": current_verifier()}
+            write_text(marker, json.dumps(marker_data, ensure_ascii=False))
+            if checkout_started is not None:
+                await checkout_started(identity)
+            for dependency in upstream:
+                if dependency["status"] not in ("done", "integrated"):
+                    raise branches.BranchError(f"선행 작업 실패: {dependency['id']}")
+                commit = dependency.get("commit")
+                if not commit:
+                    continue  # Older successful records may have no changes or commit.
+                await checkout()
                 code, output = await worktrees.git(*worktrees.IDENTITY, "merge", "--no-edit", commit, cwd=branch.path)
                 if code:
                     await worktrees.git("merge", "--abort", cwd=branch.path)
-                    result = {"status": "error", "error": f"선행 작업 병합 실패: {output[-2000:]}",
-                              "workspace_id": branch.id, "workspace_path": branch.path}
-                    task.update(status="error", error=result["error"])
-                    await announce()
-                    return result
-        write_text(Path(branch.path) / ".ana" / "delegation-running.json", json.dumps({
-            "origin": thread_id, "title": title,
-            "prompt": mask_secrets(original_prompt, secrets or []), "verify": current_verifier(),
-        }, ensure_ascii=False))
+                    raise branches.BranchError(f"선행 작업 병합 실패: {output[-2000:]}")
+            task["worker_base_commit"] = await checkout()
+            base_commit = task["worker_base_commit"]
+            write_text(marker, json.dumps({**marker_data, "worker_base_commit": base_commit}, ensure_ascii=False))
+            if checkout_started is not None:
+                await checkout_started({"worker_base_commit": base_commit})
+        except (branches.BranchError, OSError) as exc:
+            result = preparation_failure(exc, "startup")
+            await announce()
+            return {**result, **identity}
         timing = timeline_blocks.TurnTiming()
         task["started_at"] = timing.started_at
         if branch_send is not None:
@@ -323,8 +369,13 @@ async def run_routed_task(
                 routes, task, prompt, branch.path,
                 worker_factory=worker_factory, usage_tracker=usage_tracker,
                 announce=announce, secrets=secrets, activity=activity,
-                agent_id=agent_id, cooldowns=cooldowns,
+                agent_id=agent_id, cooldowns=cooldowns, checkout=checkout,
             )
+            if result["status"] == "done":
+                try:
+                    task["completion_head"] = await checkout()
+                except branches.BranchError as exc:
+                    result.update(preparation_failure(exc, "integration"))
         except asyncio.CancelledError:
             cancelled = True
             task.update(status="error", error="작업이 취소되었습니다.")
@@ -347,17 +398,27 @@ async def run_routed_task(
                     if branch_send is not None:
                         await branch_send(branch.id, {"type": "cancelled", "text": "", "is_error": False,
                                                       "duration_ms": task["duration_ms"]})
-        prepared = {}
+        prepared = result.get("preparation", {})
         if result["status"] == "done" and prepare_task_branch is not None:
             try:
                 prepared = await prepare_task_branch(branch, title, task)
             except Exception as exc:
                 prepared = {"status": "failed", "detail": mask_secrets(str(exc), secrets or [])}
+            if prepared.get("status") in ("ready", "empty"):
+                try:
+                    if prepared.get("commit") != await checkout():
+                        raise branches.BranchError("준비된 작업 커밋과 현재 브랜치 커밋이 다릅니다.")
+                except branches.BranchError as exc:
+                    prepared = {"status": "failed", "detail": str(exc)}
+            prepared = {**prepared, "stage": "integration"}
             if prepared["status"] not in ("ready", "empty"):
-                result["status"] = "error"
-                result["error"] = f"작업 브랜치 준비 실패: {prepared.get('detail') or prepared['status']}"
+                detail = mask_secrets(prepared.get("detail") or prepared["status"], secrets or [])
+                prepared["detail"] = detail
+                result.update(status="error", error=f"작업 브랜치 준비 실패: {detail}")
                 task.update(status="error", error=result["error"])
-        result["commit"] = prepared.get("commit")
+        if prepared:
+            task["preparation"] = result["preparation"] = prepared
+        result["commit"] = prepared.get("commit") if prepared.get("status") in ("ready", "empty") else None
         notice = branches.task_branch_notice(branch.branch, branch.id, prepared)
         result["output"] = f"{result.get('output') or ''}\n\n{notice}".strip()
         if task.get("history_error"):
@@ -368,9 +429,7 @@ async def run_routed_task(
             await branch_send(branch.id, {"type": "result" if result["status"] == "done" else "error",
                                           "text": result["output"], "is_error": result["status"] != "done",
                                           "duration_ms": task["duration_ms"]})
-        result["workspace_path"] = branch.path
-        result["workspace_id"] = branch.id
-        return result
+        return {**result, **identity, "worker_base_commit": base_commit}
 
     # Git callers without registered branches hand the lead a local worktree.
     tree = (
@@ -379,6 +438,17 @@ async def run_routed_task(
         else None
     )
     cwd = tree.path if tree is not None else workspace_dir
+    checkout = None
+    if tree is not None:
+        async def checkout():
+            return await branches.checkout_head(tree.path, tree.branch, base_commit=task.get("base_commit", ""),
+                                                project=tree.workspace)
+        try:
+            task["base_commit"] = await checkout()
+        except branches.BranchError as exc:
+            result = preparation_failure(exc, "startup")
+            await announce()
+            return result
     timing = timeline_blocks.TurnTiming()
     task["started_at"] = timing.started_at
     try:
@@ -386,18 +456,20 @@ async def run_routed_task(
             routes, task, prompt, cwd,
             worker_factory=worker_factory, usage_tracker=usage_tracker,
             announce=announce, secrets=secrets, activity=activity,
-            agent_id=agent_id, cooldowns=cooldowns,
+            agent_id=agent_id, cooldowns=cooldowns, checkout=checkout,
         )
     finally:
         task["duration_ms"] = timing.finish()
     if tree is not None:
         prepared = {}
         if result["status"] == "done":
-            outcome = await branches.prepare_worktree(tree, f"ANA delegate: {title}")
-            prepared = {"status": outcome.status, "commit": outcome.commit}
+            outcome = await branches.prepare_worktree(tree, f"ANA delegate: {title}", base_commit=task["base_commit"])
+            prepared = {**outcome.as_dict(), "commit": outcome.commit, "stage": "integration"}
             if outcome.status not in ("ready", "empty"):
                 result.update(status="error", error=outcome.detail)
                 task.update(status="error", error=outcome.detail)
+            task["preparation"] = result["preparation"] = prepared
+        result.update(branch=tree.branch, base_commit=task["base_commit"], commit=prepared.get("commit"))
         notice = branches.task_branch_notice(tree.branch, "", prepared)
         result["output"] = f"{result.get('output') or ''}\n\n{notice}".strip()
         task["output"] = result["output"]
@@ -407,7 +479,7 @@ async def run_routed_task(
 
 async def _run_ladder(
     routes, task: dict, prompt: str, cwd: str, *, worker_factory, usage_tracker,
-    announce, secrets, activity, agent_id: str, cooldowns, resume=None,
+    announce, secrets, activity, agent_id: str, cooldowns, resume=None, checkout=None,
 ) -> dict:
     """Runs one delegated task down the worker ladder, in `cwd`.
 
@@ -420,7 +492,13 @@ async def _run_ladder(
         idle_for = 0.0
         ran_for = 0.0
         idle_clean = False
-        base_head = await _head(cwd)
+        try:
+            base_head = await checkout() if checkout is not None else await _head(cwd)
+        except branches.BranchError as exc:
+            detail = mask_secrets(str(exc), secrets or [])
+            task.update(status="error", error=detail)
+            return {"status": "error", "error": detail,
+                    "preparation": {"status": "failed", "stage": "startup", "detail": detail}}
         run = None
         try:
             for_task = getattr(worker_factory, "for_task", None)

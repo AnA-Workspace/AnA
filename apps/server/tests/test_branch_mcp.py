@@ -236,6 +236,12 @@ async def test_merge_gate_preserves_permissions_and_records_integration(tmp_path
         assert merge(lead).json()["status"] == "dirty"
         assert task["status"] == "done" and task["integration_error"]
         assert not (folder / "change.txt").exists()
+        parent_head = _git("rev-parse", "HEAD", cwd=folder)
+        response = client.post(f"/gate/branches/{branch.id}/merge",
+                               headers={"x-ana-gate-token": lead.token}, json={"commit_project": True})
+        assert response.json()["status"] == "dirty"
+        assert _git("rev-parse", "HEAD", cwd=folder) == parent_head
+        assert (folder / "unfinished.txt").read_text() == "uncommitted user work"
         (folder / "unfinished.txt").unlink()
 
         monkeypatch.setenv("ANA_GATE_TOKEN", lead.token)
@@ -245,7 +251,7 @@ async def test_merge_gate_preserves_permissions_and_records_integration(tmp_path
         assert (folder / "change.txt").read_text(encoding="utf-8") == "worker changes"
         assert task["status"] == "integrated" and "integration_error" not in task
         assert old_task["status"] == "superseded"
-        assert lead.project.save.await_count == 2
+        assert lead.project.save.await_count == 3
 
 
 @pytest_asyncio.fixture

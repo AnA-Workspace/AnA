@@ -60,6 +60,10 @@ async def recover_interrupted_delegations(pool, runner, thread_id: str) -> None:
                 saved = json.loads(marker.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 saved = {}
+            if not isinstance(saved, dict):
+                saved = {}
+            if saved.get("planned") and "result" in saved:
+                continue  # Completed plan results are recorded in the lead turn.
             report_id = saved.get("report_id")
             if report_id:
                 async with pool.connection() as conn:
@@ -1507,7 +1511,8 @@ async def _build_runner(
         report = (
             f"[ANA GOAL {goal_id}] [EVENT {payload.get('event_id', '')}] {kind}\n"
             "Handle this event for the existing goal. Resume interrupted work with "
-            "delegate.run_task(workspace_id=...) on the preserved branch. If no checkout exists, "
+            "delegate.run_task(workspace_id=...) on the preserved branch. For a checkout mismatch, "
+            "report the blocker and preserve the checkout; retry only after the mismatch is resolved. If no checkout exists, "
             "cancel the interrupted task and reassign its stored requirements. "
             "Use current PROJECT STATE when an event predates a user edit. Answer worker questions with "
             "delegate.answer_question. Review completed branches, integrate and verify them. "
@@ -1517,7 +1522,7 @@ async def _build_runner(
         )
         report_id = uuid.uuid4().hex
         workspace_path = payload.get("workspace_path")
-        if workspace_path:
+        if workspace_path and kind == "worker_result" and payload["status"] == "done":
             from packages.governance.atomic import write_text
             marker = Path(workspace_path) / ".ana" / "delegation-running.json"
             write_text(marker, json.dumps({"result": payload, "report_id": report_id}, ensure_ascii=False))
@@ -1534,8 +1539,10 @@ async def _build_runner(
     if role == "lead":
         gate_session.project = coordinator
 
-    def release_task_branch(workspace_path: str) -> None:
-        (Path(workspace_path) / ".ana" / "delegation-running.json").unlink(missing_ok=True)
+    def release_task_branch(workspace_path: str, result: dict) -> None:
+        from packages.governance.atomic import write_text
+        write_text(Path(workspace_path) / ".ana" / "delegation-running.json",
+                   json.dumps({"planned": True, "result": result}, ensure_ascii=False))
 
     async def report_delegation(task_id: str, result: dict) -> None:
         await coordinator.finish_task(task_id, result)
@@ -1543,6 +1550,7 @@ async def _build_runner(
         card = gate_session.native_agents.get(f"routed:{task_id}")
         if card is not None:
             card.update(status=record["status"], error=record.get("error", ""), revision=record["revision"])
+            card.update({key: record[key] for key in ("commit", "preparation", "execution", "verification") if key in record})
             await gate_session.send({"type": "subagent", "text": "", "session_id": None,
                                      "is_error": record["status"] in ("error", "superseded"),
                                      "agent": card.get("agent"), "task": dict(card)})
@@ -1556,15 +1564,18 @@ async def _build_runner(
         if problem:
             raise BranchError(problem)
         from packages.orchestrator.branch_store import create_branch
-        branch = await create_branch(
+        return await create_branch(
             app.state.pool, project_id=thread_id, name=name,
-            branch=branch_name or None, allow_nested=True, hint=hint,
+            branch=branch_name or None, allow_nested=True, hint=hint, delegated=True,
         )
-        marker = Path(branch.path) / ".ana" / "delegation-running.json"
-        marker.parent.mkdir(parents=True, exist_ok=True)
+
+    def mark_task_branch(branch, title, base_commit):
         from packages.governance.atomic import write_text
-        write_text(marker, json.dumps({"origin": thread_id, "title": name}))
-        return branch
+        from packages.orchestrator.branch_store import DELEGATION_MARKER
+
+        write_text(Path(branch.path) / DELEGATION_MARKER, json.dumps({
+            "origin": thread_id, "title": title, "base_commit": base_commit,
+        }, ensure_ascii=False))
 
     async def save_branch_turn(branch, instruction, output, task):
         from packages.memory.rag import store_turn
@@ -1586,7 +1597,10 @@ async def _build_runner(
         branch_runner = app.state.runners.get(branch.id)
         if branch_runner is not None and branch_runner.busy:
             return {"status": "failed", "detail": "브랜치 대화가 아직 진행 중입니다."}
-        outcome = await prepare_delegated_branch(app.state.pool, branch.id, title)
+        outcome = await prepare_delegated_branch(
+            app.state.pool, branch.id, title,
+            base_commit=task.get("worker_base_commit", ""), expected_head=task.get("completion_head", ""),
+        )
         return {"status": outcome.status, "detail": outcome.detail,
                 "paths": list(outcome.paths), "commit": outcome.commit}
 
@@ -1598,6 +1612,7 @@ async def _build_runner(
         if task_id:
             return await delegations.request(gate_session.turn_generation, title, prompt,
                                              lambda: None, task_id)
+        await coordinator.load()
         if not workspace_id:
             problem = conventional_problem(branch_name)
             if problem:
@@ -1614,27 +1629,37 @@ async def _build_runner(
             return await delegations.request(gate_session.turn_generation, title, prompt,
                                              lambda: None, existing)
         existing_branch = None
+        prior_base_commit = ""
         if workspace_id:
+            from packages.orchestrator.branches import checkout_head
+
             existing_branch = await get_workspace(app.state.pool, workspace_id)
             owner = await get_workspace(app.state.pool, thread_id)
             owner_id = (owner.conversation_of or owner.id) if owner else thread_id
             if existing_branch is None or existing_branch.parent_id != owner_id:
                 return {"status": "error", "error": "이 프로젝트의 작업 브랜치가 아닙니다."}
+            branch_runner = app.state.runners.get(existing_branch.id)
+            if branch_runner is not None and branch_runner.busy:
+                return {"status": "error", "error": "브랜치 대화가 실행 중입니다."}
             if any(t.get("workspace_id") == workspace_id and t["status"] in ("running", "queued", "waiting")
                    for t in coordinator.state["tasks"].values()):
                 return {"status": "error", "error": "이 브랜치의 워커가 아직 실행 중입니다."}
-        goal_id = goal_id or coordinator.current_goal
+            previous = next((task for task in coordinator.state["tasks"].values()
+                             if task.get("workspace_id") == workspace_id and task["status"] != "superseded"), {})
+            prior_base_commit = previous.get("worker_base_commit") or previous.get("base_commit", "")
+            try:
+                await checkout_head(existing_branch.path, existing_branch.branch,
+                                    base_commit=prior_base_commit, project=workspace_dir)
+            except (BranchError, OSError) as exc:
+                detail = mask_secrets(str(exc), registered_secrets)
+                return {"status": "error", "error": detail, "workspace_id": workspace_id,
+                        "preparation": {"status": "failed", "stage": "startup", "detail": detail}}
         new_task_id = uuid.uuid4().hex
         try:
-            await coordinator.add_task(new_task_id, title, prompt, goal_id, needs or [], priority)
+            await coordinator.add_task(new_task_id, title, prompt, goal_id, needs or [], priority,
+                                       workspace_id=workspace_id, verify=verify)
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
-        coordinator.state["tasks"][new_task_id]["verify"] = verify
-        if existing_branch is not None:
-            for old in coordinator.state["tasks"].values():
-                if old.get("workspace_id") == workspace_id:
-                    old["status"] = "superseded"
-            coordinator.state["tasks"][new_task_id]["workspace_id"] = workspace_id
         for need in needs or []:
             if need not in delegations.by_id:
                 previous = coordinator.state["tasks"][need]
@@ -1642,7 +1667,6 @@ async def _build_runner(
                     future = asyncio.get_running_loop().create_future()
                     future.set_result({**previous, "status": "done"})
                     delegations.by_id[need] = future
-        await coordinator.save()
         parent_tier = gate_session.current_tier
         parent_agent = gate_session.current_agent or ""
         parent_model = gate_session.current_model
@@ -1671,7 +1695,19 @@ async def _build_runner(
             record = coordinator.state["tasks"][new_task_id]
             record["status"] = "running"
             await coordinator.save()
-            upstream = tuple(coordinator.state["tasks"][need] for need in record["needs"])
+            upstream = []
+            for need in record["needs"]:
+                previous = coordinator.state["tasks"][need]
+                result = delegations.by_id[need].result()
+                if (previous["status"] in ("cancelled", "superseded", "interrupted")
+                        or result.get("revision", previous["revision"]) != previous["revision"]):
+                    return {"status": "error", "error": f"최신 선행 작업 결과를 사용할 수 없습니다: {need}"}
+                upstream.append({**result, "id": need})
+
+            async def checkout_started(identity):
+                record.update(identity)
+                await coordinator.save()
+
             return await run_routed_task(
                 title, prompt, worker_factory=worker_factory,
                 workspace_dir=workspace_dir, usage_tracker=app.state.usage_tracker,
@@ -1690,7 +1726,9 @@ async def _build_runner(
                 name=name, branch_name=branch_name, parent_tier=parent_tier, tier=tier,
                 parent_agent=parent_agent, parent_model=parent_model, parent_effort=parent_effort,
                 verify=lambda: record.get("verify", ""), task_id=new_task_id, control=coordinator.controls[new_task_id],
-                project_context=coordinator.context, upstream=upstream,
+                project_context=coordinator.context, upstream=tuple(upstream),
+                checkout_started=checkout_started, prior_base_commit=prior_base_commit,
+                is_resume=existing_branch is not None,
             )
 
         return await delegations.request(
@@ -1713,6 +1751,7 @@ async def _build_runner(
             "worker_factory": worker_factory,
             "create_task_branch": create_task_branch,
             "prepare_task_branch": prepare_task_branch,
+            "mark_task_branch": mark_task_branch,
             "release_task_branch": release_task_branch,
             "save_branch_turn": save_branch_turn,
             "gate_session": gate_session,

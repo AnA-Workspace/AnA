@@ -120,16 +120,51 @@ class MergeOutcome:
                 "retired": self.retired, "retirement_error": self.retirement_error}
 
 
-async def prepare_worktree(tree: worktrees.Worktree, message: str) -> MergeOutcome:
+async def checkout_head(path: str, branch: str, *, base_commit: str = "", project: str = "") -> str:
+    """Read a named checkout's exact tip without repairing or switching it."""
+    if not Path(path).is_dir():
+        raise BranchError(f"작업 체크아웃이 없습니다: {path}")
+    code, root = await worktrees.git("rev-parse", "--show-toplevel", cwd=path)
+    if code or Path(root).resolve() != Path(path).resolve():
+        raise BranchError(f"등록된 작업 경로가 Git 체크아웃이 아닙니다: {path}")
+    code, ref = await worktrees.git("symbolic-ref", "--quiet", "HEAD", cwd=path)
+    if not branch or code or ref != f"refs/heads/{branch}":
+        actual = ref.removeprefix("refs/heads/") if not code else "HEAD 분리 또는 확인 불가"
+        raise BranchError(f"작업 체크아웃이 「{actual}」에 있습니다. 지정된 「{branch}」와 다릅니다. "
+                          f"체크아웃을 보존했습니다: {path}")
+    if project:
+        args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        code, common = await worktrees.git(*args, cwd=path)
+        if not Path(project).is_dir():
+            raise BranchError(f"대상 프로젝트 체크아웃이 없습니다: {project}")
+        project_code, project_common = await worktrees.git(*args, cwd=project)
+        if code or project_code or Path(common).resolve() != Path(project_common).resolve():
+            raise BranchError("작업 체크아웃과 대상 프로젝트가 같은 Git 저장소가 아닙니다.")
+    head = await resolve_commit(path, "HEAD")
+    if head != await resolve_commit(path, ref):
+        raise BranchError("작업 체크아웃의 HEAD와 지정된 브랜치 커밋이 다릅니다.")
+    if base_commit:
+        await require_ancestor(path, base_commit, head)
+    return head
+
+
+async def require_ancestor(path: str, base_commit: str, head: str) -> None:
+    code, _ = await worktrees.git("merge-base", "--is-ancestor", base_commit, head, cwd=path)
+    if code:
+        raise BranchError(f"작업 커밋 「{head}」에 기준 커밋 「{base_commit}」이 포함되어 있는지 확인하지 못했습니다.")
+
+
+async def prepare_worktree(
+    tree: worktrees.Worktree, message: str, *, base_commit: str = "", expected_head: str = "",
+) -> MergeOutcome:
     """Save the worker's changes on its branch and identify what the lead can merge."""
     async with worktrees.merge_lock_for(tree.path):
-        current = await worktrees.current_branch(tree.path)
-        if current != tree.branch:
-            return MergeOutcome(
-                status="moved",
-                detail=f"작업 체크아웃이 「{current or 'HEAD 분리'}」에 있습니다. "
-                       f"지정된 「{tree.branch}」 브랜치와 체크아웃을 보존했습니다.",
-            )
+        try:
+            head = await checkout_head(tree.path, tree.branch, base_commit=base_commit, project=tree.workspace)
+        except BranchError as exc:
+            return MergeOutcome(status="failed", detail=str(exc))
+        if expected_head and head != expected_head:
+            return MergeOutcome(status="failed", detail="워커 완료 후 작업 브랜치의 커밋이 변경되었습니다.")
         unresolved = await conflicted_paths(tree.path)
         if unresolved:
             return MergeOutcome(status="unresolved", detail="작업 브랜치에 해결되지 않은 충돌이 있습니다.",
@@ -139,17 +174,19 @@ async def prepare_worktree(tree: worktrees.Worktree, message: str) -> MergeOutco
             return MergeOutcome(status="failed", detail="작업 브랜치의 Git 상태를 읽지 못했습니다.")
         if status.strip() and not await worktrees.commit(tree, message):
             return MergeOutcome(status="failed", detail="작업 변경을 커밋하지 못했습니다.")
-        code, head = await worktrees.git("rev-parse", "HEAD", cwd=tree.path)
-        if code != 0:
-            return MergeOutcome(status="failed", detail="작업 커밋을 확인하지 못했습니다.")
+        try:
+            prepared_head = await checkout_head(tree.path, tree.branch, project=tree.workspace)
+            await require_ancestor(tree.path, head, prepared_head)
+        except BranchError as exc:
+            return MergeOutcome(status="failed", detail=str(exc))
         ancestor, _ = await worktrees.git(
-            "merge-base", "--is-ancestor", head, f"refs/heads/{tree.base_branch}", cwd=tree.path
+            "merge-base", "--is-ancestor", prepared_head, f"refs/heads/{tree.base_branch}", cwd=tree.path
         )
         if ancestor == 0:
-            return MergeOutcome(status="empty", detail="병합할 변경 사항이 없습니다.")
+            return MergeOutcome(status="empty", detail="병합할 변경 사항이 없습니다.", commit=prepared_head)
         if ancestor == 1:
-            return MergeOutcome(status="ready", commit=head)
-        return MergeOutcome(status="failed", detail="작업 커밋과 대상 브랜치를 비교하지 못했습니다.", commit=head)
+            return MergeOutcome(status="ready", commit=prepared_head)
+        return MergeOutcome(status="failed", detail="작업 커밋과 대상 브랜치를 비교하지 못했습니다.")
 
 
 def task_branch_notice(branch: str, workspace_id: str, prepared: dict) -> str:
@@ -315,6 +352,7 @@ async def merge_into_project(
     checkout: BranchCheckout, message: str, *, commit_project: bool = False,
     verify_commands: tuple[str, ...] = (), require_clean: bool = False,
     is_active: Callable[[], bool] = lambda: False,
+    expected_commit: str = "",
 ) -> MergeOutcome:
     """Brings the branch's work into the project checkout.
 
@@ -357,16 +395,19 @@ async def merge_into_project(
                     paths=unresolved,
                 )
 
-            if require_clean and not await clean_checkout(checkout.path):
+            if (require_clean or expected_commit) and not await clean_checkout(checkout.path):
                 return MergeOutcome(status="failed", detail="작업 브랜치에 커밋하지 않은 변경이 있어 보존했습니다.")
 
             # Checked before the project is committed: "커밋하고 머지" that
             # cannot merge must not commit either.
             commit = ""
-            if require_clean:
-                code, commit = await worktrees.git("rev-parse", "HEAD", cwd=checkout.path)
-                if code:
-                    return MergeOutcome(status="failed", detail="작업 커밋을 확인하지 못했습니다.")
+            if require_clean or expected_commit:
+                try:
+                    commit = await checkout_head(checkout.path, checkout.branch, project=checkout.project)
+                except BranchError as exc:
+                    return MergeOutcome(status="failed", detail=str(exc))
+                if expected_commit and commit != expected_commit:
+                    return MergeOutcome(status="failed", detail="준비된 작업 커밋과 현재 브랜치 커밋이 다릅니다. 다시 검토하세요.")
                 ancestor, _ = await worktrees.git(
                     "merge-base", "--is-ancestor", commit, "HEAD", cwd=checkout.project,
                 )
@@ -383,7 +424,9 @@ async def merge_into_project(
             code, dirty = await worktrees.git(
                 "status", "--porcelain", cwd=checkout.project
             )
-            if code == 0 and dirty.strip():
+            if code:
+                return MergeOutcome(status="failed", detail="프로젝트의 Git 상태를 읽지 못했습니다.")
+            if dirty.strip():
                 if not commit_project:
                     return MergeOutcome(status="dirty", detail=dirty[-2000:])
                 landed, output = await _commit_project(checkout)
@@ -392,7 +435,7 @@ async def merge_into_project(
                     # merging anyway fails in a way that reads like a conflict.
                     return MergeOutcome(status="dirty", detail=output[-2000:])
 
-            if not require_clean:
+            if not require_clean and not expected_commit:
                 await worktrees.commit(_as_worktree(checkout), message)
                 code, commit = await worktrees.git("rev-parse", "HEAD", cwd=checkout.path)
                 if code:
@@ -416,14 +459,19 @@ async def merge_into_project(
                     checked = await verify(command, checkout.path)
                     if not checked.ran or not checked.passed:
                         return MergeOutcome(status="failed", detail=f"통합 검증 실패: {checked.reason or checked.output}")
-                code, after_check = await worktrees.git("rev-parse", "HEAD", cwd=checkout.path)
+                try:
+                    after_check = await checkout_head(checkout.path, checkout.branch, project=checkout.project)
+                except BranchError as exc:
+                    return MergeOutcome(status="failed", detail=str(exc))
                 dirty_code, dirty_after = await worktrees.git("status", "--porcelain", cwd=checkout.path)
-                if code or dirty_code or after_check != tested_head or dirty_after.strip():
+                if dirty_code or after_check != tested_head or dirty_after.strip():
                     return MergeOutcome(status="failed", detail="통합 검증 중 코드가 변경되었습니다. 변경을 검토하고 다시 검증하세요.")
                 commit = tested_head
 
             if is_active():
                 return MergeOutcome(status="active", detail="브랜치 작업이 아직 진행 중입니다.")
+            if await worktrees.current_branch(checkout.project) != checkout.base_branch:
+                return MergeOutcome(status="moved", detail="병합 전에 프로젝트 체크아웃이 변경되었습니다.")
             code, output = await worktrees.git(
                 *worktrees.IDENTITY, "merge", "--no-edit", "--no-ff", commit,
                 cwd=checkout.project,

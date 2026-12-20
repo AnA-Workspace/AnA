@@ -397,6 +397,12 @@ def _verdict(result: dict) -> str:
     words. A sub-agent that says "done" after a failing test is reporting a
     claim; this line is the fact, and the lead is told to prefer it."""
     parts = []
+    execution = result.get("execution") or {}
+    preparation = result.get("preparation") or {}
+    if preparation and preparation.get("status") not in ("ready", "empty"):
+        if execution:
+            parts.append(f"worker execution: {execution['status']}")
+        parts.append(f"branch preparation ({preparation['stage']}): {preparation.get('detail', '')}")
     check = result.get("verification") or {}
     if check.get("ran"):
         parts.append(

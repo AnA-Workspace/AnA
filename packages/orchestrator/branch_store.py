@@ -58,6 +58,7 @@ async def create_branch(
     compare_ref: str | None = None,
     auto_commit: bool = True,
     hint: str = "",
+    delegated: bool = False,
 ) -> Workspace:
     """A feature branch of `project_id`: a checkout, and the row that gives it
     a conversation.
@@ -82,6 +83,12 @@ async def create_branch(
             raise NoSuchBranch("작업 공간이 없습니다.")
     if project.parent_id is not None and not allow_nested:
         raise BranchError("브랜치 아래에는 브랜치를 만들 수 없다. 한 단계까지다.")
+    if delegated:
+        allow_dirty, auto_commit = True, False
+        if project.branch:
+            start_ref = await branches.checkout_head(project.path, project.branch)
+        else:
+            start_ref = await branches.resolve_commit(project.path, "HEAD")
 
     explicit = (branch or "").strip() or None
     generated = "" if explicit else suggest_branch_name(name, hint) or ""
@@ -191,6 +198,7 @@ async def merge_branch(
     cleanup_only: bool = False, is_active: Callable[[], bool] = lambda: False,
     message: str = "",
     record_retirement: Callable[[AsyncConnection], Awaitable[None]] | None = None,
+    expected_commit: str = "",
 ) -> MergeOutcome:
     """Merge the workspace, optionally retiring its owned checkout and keeping its turns."""
     branch, project = await _branch_and_project(pool, branch_id)
@@ -205,6 +213,7 @@ async def merge_branch(
         outcome = await branches.merge_into_project(
             checkout, message or f"ANA: 「{branch.name}」 브랜치 작업", commit_project=commit_project,
             verify_commands=verify_commands, require_clean=require_clean, is_active=is_active,
+            expected_commit=expected_commit,
         )
     if not retire or outcome.status not in ("merged", "empty"):
         return outcome
@@ -225,22 +234,25 @@ async def merge_branch(
 
 
 async def prepare_delegated_branch(
-    pool: AsyncConnectionPool, branch_id: str, title: str
+    pool: AsyncConnectionPool, branch_id: str, title: str, *, base_commit: str = "", expected_head: str = "",
 ) -> MergeOutcome:
     branch, project = await _branch_and_project(pool, branch_id)
     tree = branches._as_worktree(checkout_for(project, branch))
-    return await branches.prepare_worktree(tree, f"ANA delegate: {title}")
+    return await branches.prepare_worktree(
+        tree, f"ANA delegate: {title}", base_commit=base_commit, expected_head=expected_head,
+    )
 
 
 async def finish_delegated_branch(
     pool: AsyncConnectionPool, branch_id: str, title: str, *, commit_project: bool = False,
     verify_commands: tuple[str, ...] = (), cleanup_only: bool = False,
     is_active: Callable[[], bool] = lambda: False,
+    expected_commit: str = "",
 ) -> MergeOutcome:
     return await merge_branch(
         pool, branch_id, commit_project=commit_project, verify_commands=verify_commands,
         retire=True, require_clean=True, cleanup_only=cleanup_only, is_active=is_active,
-        message=f"ANA delegate: {title}",
+        message=f"ANA delegate: {title}", expected_commit=expected_commit,
     )
 
 

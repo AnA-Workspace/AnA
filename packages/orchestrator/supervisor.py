@@ -67,6 +67,10 @@ class TaskResult:
     branch: Optional[str] = None
     commit: Optional[str] = None
     workspace_id: Optional[str] = None
+    base_commit: Optional[str] = None
+    worker_base_commit: Optional[str] = None
+    execution: Optional[dict] = None
+    preparation: Optional[dict] = None
     # The gate-screened calls this worker made and its own narration, in order,
     # so one sub-agent's record reads the way the lead's transcript does.
     tools: list = field(default_factory=list)
@@ -92,6 +96,10 @@ class TaskResult:
             "branch": self.branch,
             "commit": self.commit,
             "workspace_id": self.workspace_id,
+            "base_commit": self.base_commit,
+            "worker_base_commit": self.worker_base_commit,
+            "execution": self.execution,
+            "preparation": self.preparation,
             "tools": self.tools,
             "blocks": self.blocks,
         }
@@ -207,12 +215,19 @@ async def run_tasks(
                 result.branch = run.extras.get("branch")
                 result.commit = run.extras.get("commit")
                 result.workspace_id = run.extras.get("workspace_id")
+                result.base_commit = run.extras.get("base_commit")
+                result.worker_base_commit = run.extras.get("worker_base_commit")
+                result.execution = run.extras.get("execution")
+                result.preparation = run.extras.get("preparation")
                 result.tools = run.extras.get("tools") or result.tools
                 result.blocks = run.extras.get("blocks") or result.blocks
                 if run.failed or run.error:
                     result.status = ERROR
                     result.error = run.error or "서브에이전트가 실패를 보고함"
-                elif result.verification and result.verification.get("ran") and not result.verification.get("passed"):
+                elif result.preparation and result.preparation["status"] not in ("ready", "empty"):
+                    result.status = ERROR
+                    result.error = f"작업 브랜치 준비 실패: {result.preparation.get('detail') or result.preparation['status']}"
+                elif result.verification and not result.verification.get("passed"):
                     # The worker's own summary does not decide this: ANA ran
                     # the check and it failed, so the task failed.
                     result.status = ERROR

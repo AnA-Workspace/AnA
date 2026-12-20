@@ -8,11 +8,12 @@ from unittest.mock import Mock
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from apps.server.app.graph import build_graph
+from apps.server.app.graph import _work_the_task, build_graph
 from packages.adapters.base import AdapterEvent, AgentAdapter
 from packages.memory.embeddings import EmbeddingModel
 from packages.observability import metrics
-from packages.orchestrator import worktrees
+from packages.orchestrator import branches, verification, worktrees
+from packages.orchestrator.planner import PlanTask
 from packages.orchestrator.branch_store import create_branch, prepare_delegated_branch
 from packages.orchestrator.workspaces import create_workspace, run_workspace_migrations, set_workspace_system_prompt
 
@@ -115,6 +116,34 @@ async def _run(graph, config, *, prompt="큰 작업 해줘", plan_mode=True, age
     ]
     state = await graph.aget_state(config)
     return frames, state.values
+
+
+@pytest.mark.asyncio
+async def test_planned_worker_keeps_execution_and_check_when_checkout_changes(tmp_path, monkeypatch):
+    route = SimpleNamespace(agent="codex", model="test", effort=None, tier="test")
+    task = PlanTask(id="worker", title="worker", prompt="implement", agent="codex", verify="pytest")
+    moved = False
+
+    async def checkout():
+        if moved:
+            raise branches.BranchError("checkout moved")
+        return "base"
+
+    async def verify(command, _cwd):
+        nonlocal moved
+        moved = True
+        return verification.VerificationResult(True, False, command=command)
+
+    monkeypatch.setattr(verification, "verify", verify)
+    factory = Mock(spec=lambda: None, return_value=ScriptedAdapter(["implemented"]))
+    run, check = await _work_the_task(task, task.prompt, task.prompt, str(tmp_path), [route], factory,
+                                      lambda frame: None, checkout=checkout)
+
+    factory.assert_called_once()
+    assert run.output == "implemented" and not run.failed
+    assert run.extras["execution"]["status"] == "done"
+    assert run.extras["preparation"] == {"status": "failed", "stage": "integration", "detail": "checkout moved"}
+    assert check.failed
 
 
 @pytest.mark.asyncio
@@ -549,13 +578,14 @@ async def test_planned_worker_leaves_a_commit_for_the_lead_to_merge(db_pool, tmp
     config = _config(db_pool, lead, worker_factory, project.id)
     config["configurable"].update(
         workspace_dir=project.path, create_task_branch=open_branch,
-        prepare_task_branch=prepare, release_task_branch=released.append,
+        prepare_task_branch=prepare, release_task_branch=lambda path, result: released.append((path, result)),
     )
     await _run(build_graph(InMemorySaver()), config)
 
     [(branch, outcome)] = prepared
     assert outcome.status == "ready"
-    assert released == [branch.path]
+    assert released[0][0] == branch.path
+    assert released[0][1]["commit"] == outcome.commit
     assert not (tmp_path / "change.txt").exists()
     assert branch.id in lead.prompts[-1]
     assert outcome.commit in lead.prompts[-1]

@@ -120,8 +120,7 @@ async def test_delegated_branch_keeps_the_workers_native_session(tmp_path, monke
     from types import SimpleNamespace
 
     _routing(tmp_path, monkeypatch)
-    checkout = tmp_path / "branch"
-    checkout.mkdir()
+    checkout = _worker_checkout(tmp_path, "ana/branch/branch")
     branch = SimpleNamespace(id="project--branch", branch="ana/branch/branch", path=str(checkout))
     saved = []
 
@@ -131,7 +130,7 @@ async def test_delegated_branch_keeps_the_workers_native_session(tmp_path, monke
 
     result = await run_routed_task(
         "task", "prompt", worker_factory=lambda *args: SessionWorker("done"),
-        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={},
+        workspace_dir=str(tmp_path / "repo"), usage_tracker=FakeUsage(), native_agents={},
         send=lambda frame: asyncio.sleep(0),
         create_task_branch=lambda title: asyncio.sleep(0, result=branch),
         save_branch_turn=lambda *args: asyncio.sleep(0, result=saved.append(args)),
@@ -145,8 +144,7 @@ async def test_persistent_branch_reports_success_and_preserves_files(tmp_path, m
     from types import SimpleNamespace
 
     _routing(tmp_path, monkeypatch)
-    checkout = tmp_path / "branch"
-    checkout.mkdir()
+    checkout = _worker_checkout(tmp_path, "ana/branch/worker")
     branch = SimpleNamespace(id="project::worker", branch="ana/branch/worker", path=str(checkout))
     saved = []
     frames = []
@@ -169,7 +167,7 @@ async def test_persistent_branch_reports_success_and_preserves_files(tmp_path, m
 
     result = await run_routed_task(
         "기능 수정", "implement", worker_factory=lambda *args: Writer("완료"),
-        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={}, send=send,
+        workspace_dir=str(tmp_path / "repo"), usage_tracker=FakeUsage(), native_agents={}, send=send,
         create_task_branch=create, save_branch_turn=save,
     )
     assert result["status"] == "done"
@@ -179,13 +177,77 @@ async def test_persistent_branch_reports_success_and_preserves_files(tmp_path, m
     assert frames[-1]["task"]["workspace_id"] == branch.id
 
 
+async def test_resume_rejects_mismatched_checkout_before_deps_or_cli(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    _routing(tmp_path, monkeypatch)
+    checkout = _worker_checkout(tmp_path, "fix/expected")
+    base = _git("rev-parse", "HEAD", cwd=checkout)
+    _git("switch", "-c", "fix/actual", cwd=checkout)
+    (checkout / "user.txt").write_text("keep me")
+    branch = SimpleNamespace(id="task", branch="fix/expected", path=str(checkout))
+    worker = Mock()
+
+    result = await run_routed_task(
+        "task", "resume", worker_factory=worker, workspace_dir=str(tmp_path / "repo"),
+        usage_tracker=FakeUsage(), native_agents={}, send=lambda frame: asyncio.sleep(0),
+        create_task_branch=lambda title: asyncio.sleep(0, result=branch),
+        prior_base_commit=base, is_resume=True,
+        upstream=({"id": "dep", "status": "done", "commit": "invalid"},),
+    )
+
+    worker.assert_not_called()
+    assert result["status"] == "error" and "execution" not in result
+    assert result["preparation"]["stage"] == "startup"
+    assert "fix/actual" in result["error"] and "fix/expected" in result["error"]
+    assert _git("branch", "--show-current", cwd=checkout) == "fix/actual"
+    assert _git("rev-parse", "HEAD", cwd=checkout) == base
+    assert (checkout / "user.txt").read_text() == "keep me"
+    assert not (checkout / ".ana").exists()
+
+
+async def test_verification_and_execution_survive_checkout_move(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from packages.orchestrator import verification
+
+    _routing(tmp_path, monkeypatch)
+    checkout = _worker_checkout(tmp_path, "fix/expected")
+    base = _git("rev-parse", "HEAD", cwd=checkout)
+    branch = SimpleNamespace(id="task", branch="fix/expected", path=str(checkout))
+    worker = Mock(spec=lambda: None, return_value=FakeWorker("implemented"))
+    prepare = AsyncMock()
+
+    async def verify(command, cwd):
+        _git("switch", "-c", "fix/moved", cwd=cwd)
+        return verification.VerificationResult(True, True, command=command)
+
+    monkeypatch.setattr(verification, "verify", verify)
+    result = await run_routed_task(
+        "task", "implement", worker_factory=worker, workspace_dir=str(tmp_path / "repo"),
+        usage_tracker=FakeUsage(), native_agents={}, send=lambda frame: asyncio.sleep(0),
+        create_task_branch=lambda title: asyncio.sleep(0, result=branch),
+        prepare_task_branch=prepare, verify="pytest",
+    )
+
+    worker.assert_called_once()
+    prepare.assert_not_awaited()
+    assert result["status"] == "error" and result["commit"] is None
+    assert result["execution"]["status"] == "done"
+    assert result["verification"]["passed"] is True
+    assert result["preparation"]["stage"] == "integration"
+    assert result["base_commit"] == result["worker_base_commit"] == base
+    assert "implemented" in result["output"]
+    assert _git("branch", "--show-current", cwd=checkout) == "fix/moved"
+
+
 async def test_completed_worker_publishes_branch_progress_and_ready_commit(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from apps.server.app.websocket import branch_turn_content
 
     _routing(tmp_path, monkeypatch)
-    checkout = tmp_path / "branch"
-    checkout.mkdir()
+    checkout = _worker_checkout(tmp_path, "ana/branch/task")
     branch = SimpleNamespace(id="project--task", branch="ana/branch/task", path=str(checkout))
     branch_frames = []
     stored = []
@@ -194,7 +256,7 @@ async def test_completed_worker_publishes_branch_progress_and_ready_commit(tmp_p
         branch_frames.append((branch_id, frame))
 
     async def prepare(*args):
-        return {"status": "ready", "commit": "abc123"}
+        return {"status": "ready", "commit": _git("rev-parse", "HEAD", cwd=checkout)}
 
     async def save(_branch, instruction, output, task):
         stored.append(branch_turn_content(instruction, output, task, [])[2])
@@ -211,14 +273,14 @@ async def test_completed_worker_publishes_branch_progress_and_ready_commit(tmp_p
 
     result = await run_routed_task(
         "task", "prompt", worker_factory=lambda *args: ThinkingWorker("done"),
-        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={},
+        workspace_dir=str(tmp_path / "repo"), usage_tracker=FakeUsage(), native_agents={},
         send=lambda frame: asyncio.sleep(0),
         create_task_branch=lambda title: asyncio.sleep(0, result=branch),
         save_branch_turn=save,
         prepare_task_branch=prepare, branch_send=publish,
     )
     assert result["status"] == "done"
-    assert "작업 커밋: abc123. 리드 검토 및 병합 대기." in result["output"]
+    assert f"작업 커밋: {result['commit']}. 리드 검토 및 병합 대기." in result["output"]
     assert [frame["type"] for _, frame in branch_frames][0] == "prompt"
     assert [frame["type"] for _, frame in branch_frames][-1] == "result"
     assert all(branch_id == branch.id for branch_id, _ in branch_frames)
@@ -237,7 +299,8 @@ async def test_persistent_branch_uses_explicit_names_and_saves_original_request(
     from types import SimpleNamespace
 
     _routing(tmp_path, monkeypatch)
-    branch = SimpleNamespace(id="project--feature", branch="feat/feature", path=str(tmp_path))
+    checkout = _worker_checkout(tmp_path, "feat/feature")
+    branch = SimpleNamespace(id="project--feature", branch="feat/feature", path=str(checkout))
     created = []
     saved = []
 
@@ -251,7 +314,7 @@ async def test_persistent_branch_uses_explicit_names_and_saves_original_request(
     result = await run_routed_task(
         "작업", "Original request", name="Feature name", branch_name="feat/feature",
         worker_factory=lambda *args: FakeWorker("Final response"),
-        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={},
+        workspace_dir=str(tmp_path / "repo"), usage_tracker=FakeUsage(), native_agents={},
         send=send, create_task_branch=create,
         save_branch_turn=lambda *args: _save(saved, *args),
     )
@@ -284,7 +347,8 @@ async def test_persistent_branch_reports_worker_failure(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     _routing(tmp_path, monkeypatch)
-    branch = SimpleNamespace(id="project::worker", branch="ana/branch/worker", path=str(tmp_path))
+    checkout = _worker_checkout(tmp_path, "ana/branch/worker")
+    branch = SimpleNamespace(id="project::worker", branch="ana/branch/worker", path=str(checkout))
     saved = []
 
     async def create(name):
@@ -298,7 +362,7 @@ async def test_persistent_branch_reports_worker_failure(tmp_path, monkeypatch):
 
     result = await run_routed_task(
         "작업", "implement", worker_factory=lambda *args: FakeWorker("실패", failed=True),
-        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={}, send=send,
+        workspace_dir=str(tmp_path / "repo"), usage_tracker=FakeUsage(), native_agents={}, send=send,
         create_task_branch=create, save_branch_turn=save,
     )
     assert result["status"] == "error"
@@ -335,7 +399,8 @@ async def test_persistent_branch_keeps_history_on_cancellation(tmp_path, monkeyp
     from types import SimpleNamespace
 
     _routing(tmp_path, monkeypatch)
-    branch = SimpleNamespace(id="project::worker", branch="ana/branch/worker", path=str(tmp_path))
+    checkout = _worker_checkout(tmp_path, "ana/branch/worker")
+    branch = SimpleNamespace(id="project::worker", branch="ana/branch/worker", path=str(checkout))
     started = asyncio.Event()
     saved = []
     frames = []
@@ -357,7 +422,7 @@ async def test_persistent_branch_keeps_history_on_cancellation(tmp_path, monkeyp
 
     running = asyncio.create_task(run_routed_task(
         "작업", "implement", worker_factory=lambda *args: Waiting(""),
-        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={}, send=send,
+        workspace_dir=str(tmp_path / "repo"), usage_tracker=FakeUsage(), native_agents={}, send=send,
         create_task_branch=create, save_branch_turn=save,
     ))
     await started.wait()
@@ -396,7 +461,8 @@ async def test_delegation_starts_at_lead_route_and_shows_korean_title(tmp_path, 
     )
 
     assert seen == [("claude", None, str(tmp_path))]
-    assert result == {"status": "done", "output": "목록을 확인했습니다.", "agent": "claude"}
+    assert result == {"status": "done", "output": "목록을 확인했습니다.", "agent": "claude",
+                      "execution": {"status": "done"}}
     assert [frame["task"]["status"] for frame in frames] == ["running", "running", "done"]
     assert frames[-1]["task"]["title"] == "저장소 조회"
     assert next(iter(tasks.values()))["model"] is None
@@ -533,6 +599,13 @@ def _repo(path):
     _git("add", "-A", cwd=path)
     _git("commit", "-m", "base", cwd=path)
     return path
+
+
+def _worker_checkout(tmp_path, branch):
+    repo = _repo(tmp_path / "repo")
+    checkout = tmp_path / "branch"
+    _git("worktree", "add", "-b", branch, str(checkout), cwd=repo)
+    return checkout
 
 
 def _routing(tmp_path, monkeypatch):
