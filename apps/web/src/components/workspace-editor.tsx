@@ -35,6 +35,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { WorkspaceIcon } from "@/components/workspace-icon";
 import { publishWorkspaceChange } from "@/lib/workspace-changes";
 import { fileToIcon } from "@/lib/icon-file";
+import { notify } from "@/lib/notify";
 import { WorkspaceSettings } from "@/components/workspace-settings";
 
 function shortPath(path: string): string {
@@ -142,10 +143,17 @@ export function WorkspaceEditor({
   const mergeIntoMain = async (commitProject = false) => {
     setMerging(true);
     try {
-      setMerge(await mergeBranch(workspace.id, commitProject));
+      const result = await mergeBranch(workspace.id, commitProject);
+      setMerge(result);
       publishWorkspaceChange({ files: "all" });
       setError(null);
-      await onSaved();
+      if (result.retired) {
+        notify.success("작업 브랜치 정리 완료", "대화 기록은 상위 워크스페이스에 보존했습니다.");
+        if (result.retirement_error) notify.error("정리 상태 기록 실패", result.retirement_error);
+        await onDeleted();
+      } else {
+        await onSaved();
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -255,6 +263,11 @@ export function WorkspaceEditor({
               {mergeMessage(merge)}
               {merge.status === "conflict" &&
                 " 이 브랜치의 대화에 충돌 해결을 맡겼다. 끝나면 다시 머지해라."}
+            </FieldDescription>
+          )}
+          {merge?.retirement_error && (
+            <FieldDescription role="status" className="text-destructive">
+              브랜치 정리 실패: {merge.retirement_error}
             </FieldDescription>
           )}
         </FieldGroup>

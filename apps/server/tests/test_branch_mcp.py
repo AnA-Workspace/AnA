@@ -11,8 +11,9 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
 
-from apps.server.app import gate
+from apps.server.app import gate, workspace_merge
 from apps.server.app.main import app
 from packages.governance.session import GateRegistry
 from packages.governance.subagent_scope import Scope
@@ -20,7 +21,7 @@ from packages.mcp.servers import branch as branch_mcp
 from packages.mcp.servers.branch import CREATE, DELETE, LIST, MERGE, RENAME, handle
 from packages.orchestrator import branch_store, branches
 from packages.orchestrator.branch_store import create_branch
-from packages.orchestrator.workspaces import create_workspace, run_workspace_migrations
+from packages.orchestrator.workspaces import create_conversation, create_workspace, run_workspace_migrations
 
 
 def _git(*args, cwd) -> str:
@@ -150,7 +151,7 @@ async def test_merge_gate_preserves_permissions_and_records_integration(tmp_path
 
     project = SimpleNamespace(id="project", path=str(folder), parent_id=None, conversation_of=None)
     branch = SimpleNamespace(id="task-branch", name="worker", parent_id=project.id, path=checkout.path,
-                             branch=checkout.branch, base_branch=checkout.base_branch)
+                             branch=checkout.branch, base_branch=checkout.base_branch, checkout_ownership="branch")
     other = SimpleNamespace(id="other-branch", parent_id="other-project")
     workspaces = {row.id: row for row in (project, branch, other)}
 
@@ -158,6 +159,7 @@ async def test_merge_gate_preserves_permissions_and_records_integration(tmp_path
         return workspaces.get(ident)
 
     monkeypatch.setattr(gate, "get_workspace", get_workspace)
+    monkeypatch.setattr(workspace_merge, "get_workspace", get_workspace)
     monkeypatch.setattr(branch_store, "get_workspace", get_workspace)
     monkeypatch.setattr(gate, "load_secrets", AsyncMock(return_value=[]))
     monkeypatch.setattr(gate.audit, "record_event", AsyncMock())
@@ -363,7 +365,7 @@ def test_an_agent_creates_merges_and_deletes_in_its_own_project(client, tmp_path
     assert renamed["name"] == "인증"
 
     (Path(created["path"]) / "b.txt").write_text("new\n", encoding="utf-8")
-    merged = client.post(f"/gate/branches/{created['id']}/merge", headers=headers).json()
+    merged = client.post(f"/gate/branches/{created['id']}/merge", headers=headers, json={"retire": False}).json()
     assert merged["status"] == "merged"
     assert merged["retired"] is False
     assert Path(created["path"]).is_dir()
@@ -372,7 +374,7 @@ def test_an_agent_creates_merges_and_deletes_in_its_own_project(client, tmp_path
     assert client.delete(f"/gate/branches/{created['id']}", headers=headers).status_code == 200
 
 
-def test_lead_explicitly_merges_and_retires_a_prepared_worker_branch(client, tmp_path, workspace_pool):
+def test_lead_defaults_to_retirement_for_an_untracked_main_branch(client, tmp_path, workspace_pool):
     import asyncio
     from packages.orchestrator.branch_store import prepare_delegated_branch
 
@@ -396,11 +398,123 @@ def test_lead_explicitly_merges_and_retires_a_prepared_worker_branch(client, tmp
     assert not (folder / "change.txt").exists()
     marker.unlink()
 
-    merged = client.post(route, json={"retire": True}, headers=headers).json()
+    merged = client.post(route, headers=headers).json()
     assert merged["status"] == "merged"
     assert merged["retired"] is True
     assert (folder / "change.txt").read_text(encoding="utf-8") == "worker changes"
     assert not Path(branch.path).exists()
+
+
+@pytest.mark.parametrize("entry", ["settings", "development"])
+def test_browser_merge_persists_retirement_without_an_open_lead(client, tmp_path, workspace_pool, entry):
+    import asyncio
+
+    from packages.memory.db import EMBEDDING_DIMENSIONS
+
+    folder = _repo(tmp_path / "proj")
+
+    async def setup():
+        project = await create_workspace(workspace_pool, name="proj", path=str(folder))
+        conversation = await create_conversation(workspace_pool, project, "lead", "auto", "")
+        branch = await create_branch(workspace_pool, project_id=project.id, name="worker")
+        state = {"goals": {"goal": {}}, "tasks": {"work": {
+            "workspace_id": branch.id, "status": "running", "goal_id": "goal",
+            "verify": "test -f change.txt", "integration_error": "old failure",
+        }}}
+        async with workspace_pool.connection() as conn:
+            await conn.execute("INSERT INTO project_orchestration (thread_id, state) VALUES (%s, %s)",
+                               (conversation.id, Jsonb(state)))
+            await conn.execute(
+                "INSERT INTO workspace_task_state (thread_id, client_id, task_id, state) VALUES (%s, %s, %s, %s)",
+                (conversation.id, "turn", "native:routed:work", Jsonb({"workspace_id": branch.id, "status": "done"})),
+            )
+            await conn.execute(
+                "INSERT INTO turns (thread_id, prompt, response, embedding) VALUES (%s, %s, %s, %s)",
+                (branch.id, "worker prompt", "worker answer", str([0.0] * EMBEDDING_DIMENSIONS)),
+            )
+        return project, conversation, branch
+
+    project, conversation, branch = asyncio.run(setup())
+    path = Path(branch.path)
+    (path / "change.txt").write_text("worker change", encoding="utf-8")
+    _git("add", "change.txt", cwd=path)
+    _git("commit", "-m", "worker", cwd=path)
+    route = f"/workspaces/{branch.id}"
+
+    def merge():
+        if entry == "settings":
+            return client.post(f"{route}/merge").json()
+        return client.post(f"{route}/development/git", json={"action": "merge"}).json()
+
+    assert merge()["status"] == "active"
+    assert not (folder / "change.txt").exists()
+
+    async def complete_task(verify):
+        async with workspace_pool.connection() as conn:
+            await conn.execute(
+                "UPDATE project_orchestration SET state = jsonb_set(jsonb_set(state, '{tasks,work,status}', '\"done\"'), "
+                "'{tasks,work,verify}', %s) WHERE thread_id = %s", (Jsonb(verify), conversation.id),
+            )
+
+    asyncio.run(complete_task("git diff --exit-code HEAD HEAD^"))
+    rejected = merge()
+    assert rejected["status"] == "failed" and "통합 검증 실패" in rejected["detail"]
+    assert path.is_dir() and not (folder / "change.txt").exists()
+
+    asyncio.run(complete_task("git status --porcelain"))
+    # Unknown ignored data must survive even when Git integration succeeds.
+    private = path / ".ana/private.txt"
+    private.parent.mkdir(exist_ok=True)
+    private.write_text("keep me", encoding="utf-8")
+    kept = merge()
+    assert kept["status"] == "merged" and not kept["retired"] and kept["retirement_error"]
+    assert private.read_text(encoding="utf-8") == "keep me"
+    private.unlink()
+
+    retired = merge()
+    assert retired["status"] == "empty" and retired["retired"] and not retired["retirement_error"]
+    assert not path.exists()
+    assert not _git("branch", "--list", branch.branch, cwd=folder)
+    assert all(row["id"] != branch.id for row in client.get("/workspaces").json()["workspaces"])
+
+    async def check_state():
+        async with workspace_pool.connection() as conn:
+            task, = await (await conn.execute(
+                "SELECT state->'tasks'->'work' FROM project_orchestration WHERE thread_id = %s", (conversation.id,),
+            )).fetchone()
+            assert task["status"] == "integrated" and task["retired"] is True
+            assert "integration_error" not in task
+            card, = await (await conn.execute(
+                "SELECT state->'merge' FROM workspace_task_state WHERE thread_id = %s", (conversation.id,),
+            )).fetchone()
+            assert card == {"status": "merged", "retired": True}
+            history = await (await conn.execute(
+                "SELECT thread_id, meta->>'delegated_branch' FROM turns WHERE response = 'worker answer'",
+            )).fetchone()
+            assert history == (project.id, branch.id)
+
+    asyncio.run(check_state())
+
+
+@pytest.mark.parametrize("target", ["main", "develop"])
+def test_owned_branches_retire_by_default_only_on_main(client, tmp_path, workspace_pool, target):
+    import asyncio
+
+    folder = _repo(tmp_path / "proj")
+    if target != "main":
+        _git("switch", "-c", target, cwd=folder)
+
+    async def setup():
+        project = await create_workspace(workspace_pool, name="proj", path=str(folder))
+        return await create_branch(workspace_pool, project_id=project.id, name="worker")
+
+    branch = asyncio.run(setup())
+    path = Path(branch.path)
+    (path / "change.txt").write_text("worker change", encoding="utf-8")
+    merged = client.post(f"/workspaces/{branch.id}/merge").json()
+    assert merged["status"] == "merged" and merged["retired"] == (target == "main")
+    assert path.exists() == (target != "main")
+    assert (folder / "change.txt").read_text(encoding="utf-8") == "worker change"
 
 
 @pytest.mark.parametrize("already_integrated", [False, True])
@@ -484,13 +598,13 @@ def test_lead_defaults_to_retirement_for_tracked_workers(client, tmp_path, works
 
     asyncio.run(assert_history())
 
-    # The same name can allocate the retired workspace ID again. Its old
-    # worker record does not make the new manual branch eligible for cleanup.
+    # Reusing the ID must not apply an old task's cleanup-only restriction.
     manual = client.post("/gate/branches", json={"name": "worker", "branch": branch.branch}, headers=headers).json()
     assert manual["id"] == branch.id
-    kept = client.post(route, headers=headers).json()
-    assert kept["status"] == "empty" and kept["retired"] is False
-    assert Path(manual["path"]).is_dir()
+    (Path(manual["path"]) / "new.txt").write_text("new work", encoding="utf-8")
+    merged = client.post(route, headers=headers).json()
+    assert merged["status"] == "merged" and merged["retired"] is True
+    assert (folder / "new.txt").read_text(encoding="utf-8") == "new work"
 
 
 def test_the_gate_reports_a_refused_delete_rather_than_forcing_it(client, tmp_path, workspace_pool):

@@ -346,6 +346,8 @@ export type MergeResult = {
   detail: string;
   /** The conflicting paths, when `status` is "conflict". */
   paths: string[];
+  retired: boolean;
+  retirement_error: string;
 };
 
 export async function fetchWorkspaces(): Promise<WorkspaceSummary[]> {

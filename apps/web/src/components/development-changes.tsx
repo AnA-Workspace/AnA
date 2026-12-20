@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { renderSyntax } from "@/components/syntax-text";
 import { dev, devWrite, pullErrorMessage, type ChangeMode, type GitChange } from "@/lib/development";
 import { fileLanguage, tokenize, type SyntaxRun } from "@/lib/syntax";
+import { notify } from "@/lib/notify";
 import { publishWorkspaceChange } from "@/lib/workspace-changes";
 import { cn } from "@/lib/utils";
 
@@ -138,8 +139,16 @@ export function DevelopmentChanges({ workspaceId, isBranch, onActivity, onAsk }:
     setPullError("");
     setResult("");
     try {
-      const data = await devWrite<{ detail?: string; status?: string; commit?: string; branch?: string }>(workspaceId, "/git", { action, path, message });
+      const data = await devWrite<{ detail?: string; status?: string; commit?: string; branch?: string;
+        retired?: boolean; retirement_error?: string }>(workspaceId, "/git", { action, path, message });
       setResult(data.detail || data.status || data.commit?.slice(0, 12) || data.branch || "완료");
+      if (data.retired) {
+        notify.success("작업 브랜치 정리 완료", "대화 기록은 상위 워크스페이스에 보존했습니다.");
+        if (data.retirement_error) notify.error("정리 상태 기록 실패", data.retirement_error);
+        publishWorkspaceChange({ list: true, files: "all" });
+        return;
+      }
+      if (data.retirement_error) setError(`브랜치 정리 실패: ${data.retirement_error}`);
       if (action === "commit") setMessage("");
       setRevision((n) => n + 1);
       onActivity();
