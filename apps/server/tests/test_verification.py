@@ -186,3 +186,60 @@ def test_a_skill_the_library_does_not_have_is_dropped():
     )
 
     assert plan.tasks[0].skill == ""
+
+
+async def test_shell_syntax_preflight_does_not_execute_partial_command(tmp_path):
+    result = await verification.verify("touch canary; if then", str(tmp_path))
+    assert not result.ran and not result.retryable
+    assert "셸 구문" in result.reason
+    assert not (tmp_path / "canary").exists()
+
+
+async def test_go_flags_sent_to_shell_test_are_configuration_error(tmp_path):
+    result = await verification.verify("test -count=1 ./...", str(tmp_path))
+    assert result.failed and not result.retryable
+    assert "셸 test" in result.reason
+    assert result.as_dict()["retryable"] is False
+    assert result.command == "test -count=1 ./..."
+
+
+@pytest.mark.parametrize("command", [
+    "test 1 = 2", "test -count=1", "exit 2", "exit 127",
+    "printf 'test: unexpected operator\\n'; exit 2",
+    "printf 'dependency not found\\n'; exit 127",
+])
+async def test_valid_shell_semantics_and_test_failures_are_preserved(tmp_path, command):
+    result = await verification.verify(command, str(tmp_path))
+    assert result.ran and result.retryable
+    assert result.passed == (command == "test -count=1")
+
+
+async def test_explicit_executable_with_quoted_path_and_shell_operators(tmp_path):
+    runner = tmp_path / "go executable"
+    runner.write_text('#!/bin/sh\n[ "$1" = test ] && [ "$2" = -count=1 ] && [ "$3" = ./... ]\n')
+    runner.chmod(0o755)
+    command = f"'{runner}' test -count=1 ./... && test 1 = 1"
+    result = await verification.verify(command, str(tmp_path))
+    assert result.passed
+    assert result.command == command
+
+
+async def test_configuration_failure_does_not_redispatch_worker(tmp_path):
+    from unittest.mock import AsyncMock
+    from apps.server.app.delegation import run_routed_task
+    from apps.server.tests.test_delegation import FakeUsage, FakeWorker
+
+    starts = []
+
+    def factory(*args):
+        starts.append(args)
+        return FakeWorker("done")
+
+    result = await run_routed_task(
+        "수정", "Fix", worker_factory=factory,
+        workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={},
+        send=AsyncMock(), verify="test -count=1 ./...",
+    )
+    assert result["status"] == "error"
+    assert result["verification"]["retryable"] is False
+    assert len(starts) == 1
