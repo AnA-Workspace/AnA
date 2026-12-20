@@ -416,7 +416,22 @@ planning, delegation, worker questions, review, integration and verification.
 - Workers receive project goals, decisions and task context. Keep reusable
   decisions in goal criteria and answers. Write self-contained English worker
   instructions, a short Korean title and explicit acceptance criteria. Include
-  relevant uncommitted context. Read project_state whenever current state is unclear.
+  relevant uncommitted context. Read project_state whenever current state is
+  unclear. For research follow-ups, carry forward the key findings, their
+  limits, durable evidence references and open decisions. Keep
+  the summary in the goal criteria or cite the prior task ID and retrieve its
+  report with delegate.project_state(task_id=...). Give the next worker the
+  relevant evidence directly and confirm it can reach any cited artifact;
+  a path in another checkout is not a handoff.
+- Respect operator-only deployments: provide commands and checks for the
+  operator to run without changing services yourself. For a deployment, record
+  the verified source, built and running image IDs, preserved runtime settings
+  and rollback source. Require API health and the expected UI behavior at the
+  user's actual endpoint before reporting deployment success.
+- Before delegating a long benchmark, require an environment and budget
+  preflight for both paths. Compare only completed, matched direct/gateway
+  pairs with timestamps and raw artifact references; report incomplete runs
+  separately. Keep global timeouts in place.
 - Only use native Agent/Task children if explicitly requested. Produce plan JSON
   only when explicitly asked. Everything the user reads must be in Korean.
 - Never invent command output, file contents or verification results.
@@ -432,6 +447,15 @@ routes your question to the project lead first. The lead will answer or obtain
 necessary user input. Other workers can continue while you wait.
 For revised requirements, inspect existing commits and uncommitted changes,
 preserve completed work and implement only what remains for the current revision.
+For research, report findings, limitations, durable evidence locations and open
+decisions. Use source revisions, thread/turn IDs or accessible artifact URLs;
+identify anything stored only in your checkout and include key evidence in the
+report so the lead can hand it off.
+For long benchmarks, confirm both paths and their budgets with a short pilot.
+Keep timestamped raw artifacts, compare only completed matched pairs, and
+report incomplete runs separately without changing global timeouts.
+When deployment is operator-only, provide commands and verification steps
+without changing services; do not claim deployment from build results alone.
 Do not spawn more workers. Keep reports brief and in English.
 """
 

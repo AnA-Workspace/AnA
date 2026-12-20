@@ -70,6 +70,17 @@ instead. `ANA_ALLOWED_ORIGINS` must list the origin the browser actually uses �
 missing entry closes the WebSocket with code 1008 and the UI just shows
 "disconnected".
 
+### Updating an existing Compose deployment (operator-run)
+
+Use the [Compose update procedure in the Korean README](README.md#기존-compose-배포-업데이트-운영자-실행)
+for the build, replacement and rollback commands. Keep the existing Compose
+project, environment, mounts, network and volumes. Save the previous images
+and configuration, and confirm a recoverable backup of the database and state.
+Build from an archive of the verified commit, record the revision labels and
+image IDs, and verify that the replacement containers run those IDs. From the
+user's actual access path, check the API's `/healthz` and exercise the expected
+behavior in the browser at the user's UI address before reporting success.
+
 ### Environment
 
 | Variable | Meaning |
@@ -107,6 +118,13 @@ incoming CLI gets:
 Same-agent turns skip the brief and use semantic recall (pgvector) over past
 turns instead. See `packages/orchestrator/handoff.py`.
 
+**Delegated research handoff:** Workers report findings, limits, open decisions
+and durable evidence references (thread/turn IDs, commit and path, or accessible
+artifact URLs). Leads keep the essentials in goal criteria or retrieve the
+prior report with `delegate.project_state(task_id=...)` and include the relevant
+evidence in the next task. Confirm access before relying on an artifact that
+may exist only in a worker checkout.
+
 ## Observability
 
 Self-hosted, so nothing leaves the machine:
@@ -127,6 +145,17 @@ no-op, and a Langfuse that is down or misconfigured can never fail a turn.
 
 `GET /metrics` on the API serves the Prometheus exposition directly if you
 want to scrape it from somewhere else.
+
+### Long direct/gateway benchmarks
+
+Pilot both paths to confirm the environment, authentication, tool versions,
+responses, and artifact capture. Record versions, host and load, inputs, model,
+concurrency and warm-up; budget time, requests, tokens, cost and timeouts before
+the full run. Split work into bounded batches if needed, keeping global
+timeouts in place. Run both paths with matching conditions close together and
+save pair IDs, UTC start/end times, exit status and raw artifact locations.
+Compare only completed, matched pairs; report failures, timeouts, missing or
+mismatched legs separately. If there are no valid pairs, report no comparison.
 
 ## Governance
 
@@ -315,9 +344,8 @@ project — same gate, same worktree-per-sub-agent isolation, same audit log:
   could rewrite the rules that screen it. The `ana-governance-self-edit` rule
   escalates every tool call touching `config/governance.yaml` or
   `packages/governance/{rules,hook,secrets}.py` to an approval card.
-- Everything else (the FastAPI app, the adapters, the web UI) runs from the
-  image, so those edits need `docker compose up --build` — the workspace shows
-  you the source, it does not hot-swap the running orchestrator.
+- The FastAPI app, adapters and web UI run from images. Workspace edits do not
+  replace the running images; follow [the Compose update procedure](#updating-an-existing-compose-deployment-operator-run).
 
 ### Per-workspace containers
 
