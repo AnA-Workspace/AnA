@@ -24,6 +24,9 @@ export default function GitHubHarness() {
     <button id="settle" onClick={() => setActive(false)}>완료</button>
     <Reasoning text="파일과 기존 동작을 확인합니다." streaming={active} />
     {/* One displayed thought and one tool contribute two work items. */}
-    <ToolCalls active={active} startedAt={started} durationMs={11000} reasoning="연결된 작업의 생각 과정" tools={[{ tool_use_id: "fixture", tool_name: "read_file", input: { path: "/project/" + "long-path/".repeat(20) }, verdict: "allow", decided_by: "rule", rule_id: null, category: "read", started_at_ms: started, ...(active ? {} : { ended_at_ms: started + 11000 }) }]} />
+    <ToolCalls active={active} startedAt={started} durationMs={11000} work={[
+      { kind: "reasoning", text: "연결된 작업의 생각 과정" },
+      { kind: "tool", tool: { tool_use_id: "fixture", tool_name: "read_file", input: { path: "/project/" + "long-path/".repeat(20) }, verdict: "allow", decided_by: "rule", rule_id: null, category: "read", started_at_ms: started, ...(active ? {} : { ended_at_ms: started + 11000 }) } },
+    ]} />
   </div>;
 }

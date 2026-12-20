@@ -13,16 +13,6 @@ async def _collect(stream):
     return [event async for event in stream]
 
 
-def test_parse_event_assistant_text():
-    event = ClaudeCodeAdapter._parse_event(
-        {"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}},
-        session_id="sid",
-    )
-    assert event is not None
-    assert event.type == "text"
-    assert event.text == "hi"
-
-
 def test_parse_event_result():
     event = ClaudeCodeAdapter._parse_event(
         {
@@ -168,33 +158,17 @@ def test_build_args_includes_model_and_effort_when_set(tmp_path):
     assert args[args.index("--effort") + 1] == "high"
 
 
-def test_parse_event_surfaces_extended_thinking():
-    event = ClaudeCodeAdapter._parse_event(
-        {
-            "type": "assistant",
-            "message": {"content": [{"type": "thinking", "thinking": "생각 중"}]},
-        },
-        session_id="sid",
-    )
+@pytest.mark.parametrize("partial", [False, True])
+async def test_run_stream_preserves_thinking_before_text_without_duplication(tmp_path, partial):
+    env = {"PATH": "/usr/bin:/bin", "FAKE_CLAUDE_THINKING": "1"}
+    if partial:
+        env["FAKE_CLAUDE_PARTIAL"] = "1"
+    adapter = ClaudeCodeAdapter(workspace_dir=str(tmp_path), env=env, executable=sys.executable)
+    adapter._extra_args_prefix = [FAKE_CLI]
 
-    # Thinking is its own event type so the UI can show it apart from the
-    # answer (and collapse it) rather than mixing it into the reply.
-    assert event is not None
-    assert (event.type, event.text) == ("reasoning", "생각 중")
+    events = await _collect(adapter.run_stream("ping"))
 
-
-def test_parse_event_prefers_text_over_thinking():
-    event = ClaudeCodeAdapter._parse_event(
-        {
-            "type": "assistant",
-            "message": {
-                "content": [
-                    {"type": "thinking", "thinking": "생각"},
-                    {"type": "text", "text": "답변"},
-                ]
-            },
-        },
-        session_id="sid",
-    )
-
-    assert (event.type, event.text) == ("text", "답변")
+    content = [(event.type, event.text) for event in events if event.type in ("reasoning", "text")]
+    assert content == [("reasoning", "Check the result."), *(
+        [("text", "po"), ("text", "ng")] if partial else [("text", "pong")]
+    )]

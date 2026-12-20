@@ -11,10 +11,11 @@ screened them.
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from apps.server.app.graph import _TurnOutcome, _run_worker, _stream_turn, _worker_tool
+from apps.server.app.graph import _TurnOutcome, _stream_turn, _work_the_task, _worker_tool
 from packages.adapters.base import cli_tool_name, cli_tool_record
 from packages.adapters.cursor import CursorAdapter
 from packages.adapters.opencode import OpenCodeAdapter
@@ -124,19 +125,23 @@ async def test_a_worker_on_a_hookless_cli_fills_its_own_card(tmp_path):
 
     class _Task:
         id = "task-1"
+        scope = None
+        verify = None
 
-    await _run_worker(
-        _cursor(tmp_path),
-        "ping",
-        on_tool=lambda tool: _worker_tool(frames.append, card, _Task, "cursor", tool),
+    await _work_the_task(
+        _Task, "ping", "ping", str(tmp_path),
+        [SimpleNamespace(agent="cursor", model="auto", effort=None, tier=None)],
+        lambda *_: _cursor(tmp_path), frames.append, card=card,
     )
 
     assert [tool["tool_name"] for tool in card["tools"]] == ["Bash", "Edit"]
     # The id the browser routes by: a worker's calls belong on its card, not in
     # the lead's reply.
     assert all(tool["agent_id"] == "task-1" for tool in card["tools"])
-    assert [block["kind"] for block in card["blocks"]] == ["tool", "tool"]
-    assert all(frame["tool"]["agent_id"] == "task-1" for frame in frames)
+    assert [block["kind"] for block in card["blocks"]] == ["reasoning", "text", "tool", "tool"]
+    assert frames[0]["type"] == "reasoning"
+    assert frames[0]["task_id"] == "task-1"
+    assert all(frame["tool"]["agent_id"] == "task-1" for frame in frames if frame["type"] == "tool")
 
 
 def test_a_repeated_call_updates_the_card_instead_of_doubling_it():

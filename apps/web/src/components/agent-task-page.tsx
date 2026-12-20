@@ -10,7 +10,7 @@ import { ToolCalls } from "@/components/tool-calls";
 import { useTabs } from "@/components/tabs";
 import { AGENTS_CHANGED, publishLiveAgents, readLiveAgents } from "@/lib/agent-live";
 import { fetchThreadHistory, fetchTurnDetail } from "@/lib/api";
-import { useChatSocket, type SubagentTask, type ToolEvent, type ToolRun } from "@/hooks/useChatSocket";
+import { useChatSocket, type SubagentTask } from "@/hooks/useChatSocket";
 
 export default function AgentTaskPage({ sessionId, taskId, turnId: selectedTurnId, startedAt }: { sessionId: string; taskId: string; turnId: number | null; startedAt: number | null }) {
   const [storedTask, setTask] = useState<SubagentTask | null>(null);
@@ -89,9 +89,9 @@ export default function AgentTaskPage({ sessionId, taskId, turnId: selectedTurnI
     const tools = [...(agent?.tools ?? []), ...(agent?.blocks ?? []).filter((block) => block.kind === "tool").map((block) => block.kind === "tool" ? block.tool : null).filter((item) => item !== null)];
     return tools.find((item) => item.tool_use_id === toolUseId)?.input ?? null;
   };
-  const loadRun = turnId === null ? undefined : async (run: ToolRun): Promise<ToolEvent[]> => {
+  const loadRuns = turnId === null ? undefined : async () => {
     const turn = await fetchTurnDetail(sessionId, turnId);
-    return turn ? toolRuns(turn)[run.index] ?? [] : [];
+    return turn ? toolRuns(turn) : [];
   };
 
   return (
@@ -111,7 +111,7 @@ export default function AgentTaskPage({ sessionId, taskId, turnId: selectedTurnI
             {task.scope && <Badge variant="outline">{task.scope.mode === "read" ? "읽기 전용" : "쓰기 가능"}{task.scope.paths?.length ? ` · ${task.scope.paths.join(", ")}` : ""}</Badge>}
           </div>
           {task.prompt && <section className="rounded-md border p-4"><div className="mb-2 text-xs text-muted-foreground">지시 내용</div><p className="whitespace-pre-wrap text-sm">{task.prompt}</p></section>}
-          {task.blocks?.length ? <BlockList blocks={task.blocks} loadFullInput={loadFullInput} loadRun={loadRun} running={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} /> : task.tools?.length ? <ToolCalls tools={task.tools} active={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} /> : null}
+          {task.blocks?.length ? <BlockList blocks={task.blocks} loadFullInput={loadFullInput} loadRuns={loadRuns} running={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} /> : task.tools?.length ? <ToolCalls work={task.tools.map((tool) => ({ kind: "tool", tool }))} active={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} /> : null}
           {task.output ? <Markdown>{task.output}</Markdown> : <p className="text-sm text-muted-foreground">{task.error ?? "작업 결과를 기다리는 중…"}</p>}
           {task.output && task.error && <p className="text-sm text-destructive">{task.error}</p>}
         </>}
