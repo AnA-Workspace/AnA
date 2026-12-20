@@ -74,6 +74,94 @@ cd apps/web && NEXT_PUBLIC_WS_PORT=8100 npm run dev -- -p 3005 -H 0.0.0.0
 빠진 항목이 있으면 WebSocket이 코드 1008로 닫히고 UI에는 "disconnected"만
 표시됩니다.
 
+### 기존 Compose 배포 업데이트 (운영자 실행)
+
+이 절차의 명령은 배포 호스트에서 운영자가 실행합니다. 아래 예시는 `server`와
+`web`을 함께 빌드하는 경우입니다. 새로 설치할 때와 달리 `.env`를 덮어쓰거나
+Compose 프로젝트를 새로 만들지 않습니다.
+
+1. 기존 배포의 Compose 프로젝트 이름, 작업 디렉터리, `-f` 파일과 순서, 환경
+   파일과 프로필을 확인합니다. 같은 프로젝트·네트워크·포트·바인드 마운트·볼륨을
+   유지합니다. 특히 `ANA_WORKSPACE_NETWORK`, `ANA_STATE_VOLUME`, `ANA_STATE_DIR`
+   아래의 UI 설정, `ANA_ROUTING_RULES`로 별도 지정한 파일, DB 및 `ANA_SECRET_KEY`를
+   보존합니다. 실제 사용자 UI 주소와 브라우저가 호출하는 API 주소도 기록합니다.
+   업그레이드 전 Compose/환경 설정과 바인드된 설정·스킬을 비공개로 보관하고,
+   DB와 상태 볼륨의 일관된 백업 및 복구 방법을 확보합니다.
+2. 1단계에서 확인한 Compose 옵션을 사용해 교체 대상의 현재 컨테이너를
+   `docker compose ... ps -q <service>`로 찾고,
+   `docker inspect --format '{{.Image}}' <container-id>`로 실행 중인 이미지 ID를
+   기록합니다. 빌드가 기존 태그를 옮기기 전에 `docker image tag <image-id>
+   ana-rollback/<service>:<release-id>`처럼 서비스별 보존 태그를 붙입니다. 현재
+   `cli-updater`를 쓰면 이 서비스의 이미지 ID도 별도로 기록하고 보존합니다.
+   보존한 이미지와 백업은 검증이 끝날 때까지 정리하지 않습니다.
+3. 합의한 검증을 통과한 **전체 커밋 SHA**를 사용합니다. 배포용 작업 디렉터리와
+   빌드 컨텍스트를 분리하면 미커밋 파일이나 다른 브랜치가 빌드에 섞이지 않습니다.
+   다음 Bash 예시의 변수는 운영자가 확인한 값입니다. `compose`에는 기존 배포의
+   추가 `-f` 파일과 `--profile` 옵션도 같은 순서로 넣습니다.
+
+   ```bash
+   # repo: 검증한 로컬 저장소, verified_sha: 검증한 전체 커밋 SHA
+   # deploy_dir / env_file / compose_file: 기존 배포의 절대 경로
+   # project: 기존 Compose 프로젝트 이름
+   compose=(docker compose --project-directory "$deploy_dir" --env-file "$env_file" \
+     -p "$project" -f "$compose_file")
+   (
+     set -e -o pipefail
+     export ANA_RELEASE_SHA="$verified_sha"
+     release_dir=$(mktemp -d)
+     export ANA_RELEASE_SRC="$release_dir/src"
+     test "$(git -C "$repo" rev-parse --verify "$ANA_RELEASE_SHA^{commit}")" = "$ANA_RELEASE_SHA"
+     mkdir "$ANA_RELEASE_SRC"
+     git -C "$repo" archive "$ANA_RELEASE_SHA" | tar -x -C "$ANA_RELEASE_SRC"
+     cat > "$release_dir/build-override.yml" <<'YAML'
+   services:
+     server:
+       build:
+         context: ${ANA_RELEASE_SRC:?}
+         labels:
+           org.opencontainers.image.revision: ${ANA_RELEASE_SHA:?}
+     web:
+       build:
+         context: ${ANA_RELEASE_SRC:?}/apps/web
+         labels:
+           org.opencontainers.image.revision: ${ANA_RELEASE_SHA:?}
+   YAML
+     "${compose[@]}" -f "$release_dir/build-override.yml" build server web
+   )
+   ```
+
+   빌드 실패 시 중단합니다. 빌드 출력에서 서비스별 이미지 참조를 확인합니다(기본값은
+   `ana-server:latest`와 `<project>-web:latest`). 각 참조에 아래 명령을 실행해 실제
+   이미지 ID와 SHA 라벨을 기록하고, 라벨이 검증한 SHA와 다르면 중단합니다.
+
+   ```bash
+   docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_ref"
+   ```
+
+   Compose 파일 변경도 이번 배포 범위라면 빌드 전에 기존 운영 설정을 유지한 채
+   먼저 검토·반영합니다. 운영 체크아웃에서 직접 마운트하는 `config/`, 스킬, 사용 중인
+   `cli_updates.py`는 이미지에 들어 있는 파일을 가릴 수 있으므로 운영자가 실제 마운트
+   원본의 버전도 확인합니다. 웹의 `NEXT_PUBLIC_*` 값은 빌드에 들어가므로 실제 주소와
+   일치하는지도 확인합니다.
+4. 운영자 승인 후 이미지 참조가 여전히 기록한 ID를 가리키는지 확인하고 기존 Compose
+   설정으로 `"${compose[@]}" up -d --no-deps --no-build --pull never server web`을
+   실행합니다. `cli-updater`가 이미 운영 중이고
+   새 서버 이미지로 함께 교체할 계획이면 대상에 포함합니다. DB나 다른 서비스는
+   교체하지 않습니다. 교체된 각 컨테이너의 `.Image`가 기록한 빌드 ID와 같은지 다시
+   확인합니다.
+5. **사용자와 같은 접속 경로**에서 `curl -fsS --max-time 10 "${api_base%/}/healthz"`
+   응답이 `{"status":"ok"}`인지 확인합니다. 이어서 실제 사용자 UI 주소를 브라우저로
+   열어 API/채팅 연결과 이번 변경의 기대 동작을 확인합니다(예: 변경한 버튼을 눌러
+   기대 결과 확인). 시각·주소·결과를 남깁니다. 주소에 접근할 수 없거나 한쪽이라도
+   확인하지 못했다면 미검증으로 보고합니다.
+6. 되돌릴 때는 보관한 Compose/환경 및 바인드 설정을 복원하고, 보존 태그의 이전
+   이미지를 이전 서비스 참조에 다시 태그한 뒤 같은 `up` 명령을 실행합니다. 동일
+   참조를 쓰던 서비스의 이전 이미지 ID가 서로 다르면 롤백용 Compose 오버라이드로
+   각 서비스의 보존 태그를 지정합니다. 동일한 상태 볼륨과 네트워크를 유지하고
+   4–5단계를 다시 확인합니다. 이미지 롤백은 DB/상태 변경을 되돌리지 않으므로,
+   호환되지 않는 데이터 변경이 있다면 데이터 복구는 백업과 예상 손실 범위를 검토해
+   별도로 결정합니다.
+
 ### 환경 변수
 
 | 변수                                | 의미                                                                                                                                                                    |
@@ -113,6 +201,13 @@ Codex와 OpenCode CLI는 서버 이미지에 검증된 버전이 포함됩니다
 같은 에이전트가 이어서 받는 턴은 요약을 건너뛰고 대신 과거 턴에 대한 의미 기반
 회상(pgvector)을 씁니다. `packages/orchestrator/handoff.py`를 참고하세요.
 
+**위임 조사 결과를 이어받을 때:** 워커는 핵심 발견·한계·미결정을 출처와 함께
+보고합니다. 출처는 스레드/턴 ID, 저장소의 커밋과 경로, 권한이 확인된 아티팩트 URL
+같이 다음 워커가 다시 열 수 있는 위치를 사용합니다. 리드는 목표 기준에 핵심 근거를
+남기거나 `delegate.project_state(task_id=...)`로 원래 워커 보고를 꺼내 후속 작업에
+관련 내용을 넣습니다. 격리된 체크아웃에만 있는 파일은 후속 워커가 갖고 있다고
+가정하지 말고, 핵심 내용을 보고에 담고 필요한 경우 접근을 확인합니다.
+
 ## 관측성
 
 자체 호스팅이라 아무것도 머신 밖으로 나가지 않습니다:
@@ -133,6 +228,20 @@ Codex와 OpenCode CLI는 서버 이미지에 검증된 버전이 포함됩니다
 
 API의 `GET /metrics`는 Prometheus 형식을 직접 제공하므로 다른 곳에서 수집해도
 됩니다.
+
+### 장시간 direct/gateway 비교 측정
+
+1. 먼저 두 경로에서 짧은 파일럿을 돌려 대상·인증·도구 버전·응답 형식과 결과 저장을
+   확인합니다. 소스/이미지 버전, 호스트 자원과 부하, 모델·입력·동시성·워밍업 조건을
+   기록합니다. 반복 횟수와 예상 벽시계 시간, 토큰/비용/요청 한도, 클라이언트·게이트웨이·
+   실행 도구의 타임아웃을 확인합니다. 예산에 맞춰 묶음을 나누거나 개별 실행에 유한한
+   제한을 설정하고 전역 타임아웃은 그대로 둡니다.
+2. 같은 환경·입력·조건에서 direct와 gateway를 가까운 시간에 한 쌍으로 실행합니다.
+   쌍 ID, 경로별 UTC 시작/종료 시각, 실행 설정, 종료 상태와 원시 결과/로그의 접근
+   가능한 위치를 남깁니다. 로그를 공유할 때 자격 증명은 제외합니다.
+3. 두 경로가 모두 완료하고 조건이 일치한 쌍만 차이 및 집계에 넣습니다. 누락·실패·
+   시간 초과나 조건이 달라진 실행은 사유와 원시 자료를 별도 기록하고, 성공한 한쪽을
+   다른 쌍의 결과와 섞지 않습니다. 유효 쌍이 없으면 비교 결과를 내지 않습니다.
 
 ## 거버넌스
 
@@ -315,9 +424,9 @@ AnA 자체 체크아웃을 마운트하면 목록에 평범한 워크스페이�
   규칙은 `config/governance.yaml`이나
   `packages/governance/{rules,hook,secrets}.py`를 건드리는 모든 도구 호출을 승인
   카드로 올립니다.
-- 그 밖의 모든 것(FastAPI 앱, 어댑터, 웹 UI)은 이미지에서 실행되므로 수정하면
-  `docker compose up --build`가 필요합니다. 워크스페이스는 소스를 보여줄 뿐,
-  실행 중인 오케스트레이터를 바로 교체하지 않습니다.
+- FastAPI 앱, 어댑터, 웹 UI는 이미지에서 실행됩니다. 워크스페이스 수정과 실행 중인
+  이미지 교체는 별개입니다. 교체는 [기존 Compose 배포 업데이트](#기존-compose-배포-업데이트-운영자-실행)
+  절차를 따릅니다.
 
 ### 워크스페이스별 컨테이너
 
