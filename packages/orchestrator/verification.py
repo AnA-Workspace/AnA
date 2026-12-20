@@ -19,6 +19,7 @@ be a hole straight through the gate. Only a command the rules *allow* runs; an
 import asyncio
 import contextlib
 import os
+import re
 import signal
 from dataclasses import dataclass
 from typing import Optional
@@ -99,6 +100,22 @@ async def verify(
         )
 
     try:
+        # Parse with the same shell used below, after governance, without executing
+        # substitutions or partial commands. Never repair model-supplied shell text.
+        syntax = await asyncio.create_subprocess_exec(
+            "/bin/sh", "-n", "-c", command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        syntax_output, _ = await syntax.communicate()
+        if syntax.returncode:
+            return VerificationResult(
+                ran=False, passed=False, command=command,
+                output=_tail(syntax_output.decode("utf-8", errors="replace").strip()),
+                reason="검증 명령 설정 오류: 셸 구문을 확인하세요",
+                retryable=False,
+            )
+
         process = await asyncio.create_subprocess_shell(
             command,
             cwd=cwd,
@@ -113,7 +130,8 @@ async def verify(
         )
     except OSError as exc:
         return VerificationResult(
-            ran=False, passed=False, command=command, reason=f"실행 실패: {exc}"
+            ran=False, passed=False, command=command, reason=f"실행 실패: {exc}",
+            retryable=False
         )
 
     # Read on a separate task and wait on the *process*, not on communicate():
@@ -145,16 +163,37 @@ async def verify(
         )
 
     text = output.decode("utf-8", errors="replace").strip()
+    configuration_error = _configuration_error(process.returncode, text)
     return VerificationResult(
         ran=True,
         passed=process.returncode == 0,
         command=command,
         output=_tail(text),
         reason=("" if process.returncode == 0 else
-                "검증 명령을 찾지 못함 (종료 코드 127)" if process.returncode == 127 else
+                configuration_error if configuration_error else
                 f"종료 코드 {process.returncode}"),
-        retryable=process.returncode != 127,
+        retryable=not configuration_error,
     )
+
+
+def _configuration_error(returncode: int, output: str) -> str:
+    # Exit codes alone also belong to real test runners. Require the shell's
+    # diagnostic prefix and the matching status; don't classify compiler/test
+    # usage messages or arbitrary "not found" text as configuration failures.
+    shell = r"(?:/bin/)?sh: (?:[0-9]+: )?"
+    if returncode == 127 and re.search(
+        rf"^{shell}[^\n]+: (?:not found|command not found)$", output, re.MULTILINE
+    ):
+        return "검증 명령을 찾지 못함 (종료 코드 127): 실행 파일 경로를 확인하세요"
+    if returncode == 2 and re.search(
+        rf"^{shell}test: -count(?:=[^:\n]+)?: unexpected operator$",
+        output, re.MULTILINE,
+    ):
+        return (
+            "검증 명령 설정 오류: Go test 옵션이 셸 test에 전달됨. "
+            "Go 실행 파일을 명시하세요 (예: /usr/local/go/bin/go test -count=1 ./...)"
+        )
+    return ""
 
 
 def _kill_tree(process) -> None:
