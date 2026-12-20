@@ -273,6 +273,7 @@ const ThoughtLine: React.FC<ThoughtLineProps> = ({
           type="button"
           className="thought-line__head"
           data-toggle={toggle ? '' : undefined}
+          aria-label={isWorking ? label : doneText}
           aria-expanded={toggle ? open : undefined}
           tabIndex={toggle ? 0 : -1}
           onClick={() => {

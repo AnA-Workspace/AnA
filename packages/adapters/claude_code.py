@@ -135,6 +135,8 @@ class ClaudeCodeAdapter(AgentAdapter):
         )
 
         streamed_text = False
+        streamed_thinking = False
+        thinking_parts: dict[int, list[str]] = {}
         async for raw_line in self._process.stdout:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
@@ -144,17 +146,36 @@ class ClaudeCodeAdapter(AgentAdapter):
             except json.JSONDecodeError:
                 continue
             if raw_event.get("type") == "stream_event":
-                delta = raw_event.get("event", {}).get("delta", {})
+                event = raw_event.get("event", {})
+                delta = event.get("delta", {})
                 if delta.get("type") == "text_delta" and delta.get("text"):
                     streamed_text = True
                     yield AdapterEvent(type="text", text=delta["text"], session_id=resolved_session_id, raw=raw_event)
+                elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                    thinking_parts.setdefault(event.get("index", 0), []).append(delta["thinking"])
+                elif event.get("type") == "content_block_stop":
+                    thinking = "".join(thinking_parts.pop(event.get("index", 0), []))
+                    if thinking:
+                        streamed_thinking = True
+                        yield AdapterEvent(type="reasoning", text=thinking, session_id=resolved_session_id, raw=raw_event)
+                continue
+            if raw_event.get("type") == "assistant":
+                # Claude also sends the completed content. Replay the readable
+                # blocks only when their partial stream did not already do so.
+                content = raw_event.get("message", {}).get("content", [])
+                for block in content:
+                    kind = block.get("type")
+                    if kind == "thinking" and block.get("thinking") and not streamed_thinking:
+                        yield AdapterEvent(type="reasoning", text=block["thinking"], session_id=resolved_session_id, raw=raw_event)
+                    if kind == "text" and block.get("text") and not streamed_text:
+                        yield AdapterEvent(type="text", text=block["text"], session_id=resolved_session_id, raw=raw_event)
+                if any(block.get("type") == "thinking" for block in content):
+                    streamed_thinking = False
+                    thinking_parts.clear()
+                if any(block.get("type") == "text" for block in content):
+                    streamed_text = False
                 continue
             parsed = self._parse_event(raw_event, resolved_session_id)
-            if streamed_text and raw_event.get("type") == "assistant" and parsed and parsed.type == "text":
-                # With partial messages enabled Claude also sends the complete
-                # assistant message. Its text has already reached the browser.
-                streamed_text = False
-                continue
             if parsed is not None:
                 yield parsed
 
@@ -176,26 +197,6 @@ class ClaudeCodeAdapter(AgentAdapter):
             model = event.get("model")
             if model:
                 return AdapterEvent(type="model", text=model, session_id=session_id, model=model, raw=event)
-            return None
-        if event_type == "assistant":
-            content = event.get("message", {}).get("content", [])
-            text = "".join(
-                block.get("text", "") for block in content if block.get("type") == "text"
-            )
-            if text:
-                return AdapterEvent(type="text", text=text, session_id=session_id, raw=event)
-            # Extended thinking arrives as its own block type. It is shown
-            # separately from the answer rather than dropped: "what is it doing
-            # right now" is most of what a user wants during a long turn.
-            thinking = "".join(
-                block.get("thinking", "")
-                for block in content
-                if block.get("type") == "thinking"
-            )
-            if thinking:
-                return AdapterEvent(
-                    type="reasoning", text=thinking, session_id=session_id, raw=event
-                )
             return None
         if event_type == "result":
             return AdapterEvent(

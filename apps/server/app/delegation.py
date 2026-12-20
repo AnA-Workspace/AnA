@@ -272,9 +272,12 @@ async def run_routed_task(
         if timing is not None and timing.duration_ms is None and task["status"] != "running":
             # A CLI rung can finish before verification or a retry does.
             return
+        # Replay retains the frame. Later deltas and tool results mutate the card.
+        snapshot = {**task, "blocks": [dict(block) for block in task["blocks"]],
+                    "tools": list(task["tools"])}
         frame = {"type": "subagent", "text": "", "session_id": None,
                     "is_error": task["status"] == "error",
-                    "agent": task["agent"], "task": dict(task)}
+                    "agent": task["agent"], "task": snapshot}
         await send(frame)
         if branch_send is not None and task.get("workspace_id"):
             await branch_send(task["workspace_id"], frame)
@@ -430,6 +433,10 @@ async def _run_ladder(
                 timeline_blocks.append_text(task.setdefault("blocks", []),
                                             mask_secrets(text, secrets or []))
                 await announce()
+            async def report_reasoning(text: str) -> None:
+                timeline_blocks.append_reasoning(task.setdefault("blocks", []),
+                                                 mask_secrets(text, secrets or []))
+                await announce()
             async def report_tool(tool: dict) -> None:
                 def masked(value):
                     if isinstance(value, str):
@@ -452,6 +459,7 @@ async def _run_ladder(
                     # narration is visible while it works and survives a run
                     # that never reaches a result.
                     on_text=report_text,
+                    on_reasoning=report_reasoning,
                     on_tool=report_tool,
                     tracker=activity,
                     key=agent_id,

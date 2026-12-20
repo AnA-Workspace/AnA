@@ -199,8 +199,18 @@ async def test_completed_worker_publishes_branch_progress_and_ready_commit(tmp_p
     async def save(_branch, instruction, output, task):
         stored.append(branch_turn_content(instruction, output, task, [])[2])
 
+    class ThinkingWorker(FakeWorker):
+        async def run_stream(self, prompt, session_id=None):
+            tool = {"tool_use_id": "call-1", "tool_name": "Read", "verdict": "allow"}
+            yield AdapterEvent(type="tool", raw={"tool": tool})
+            yield AdapterEvent(type="reasoning", text="Check the file.")
+            yield AdapterEvent(type="tool", raw={"tool": {**tool, "ended_at_ms": 100}})
+            yield AdapterEvent(type="reasoning", text="Confirm the result.")
+            async for event in super().run_stream(prompt, session_id):
+                yield event
+
     result = await run_routed_task(
-        "task", "prompt", worker_factory=lambda *args: FakeWorker("done"),
+        "task", "prompt", worker_factory=lambda *args: ThinkingWorker("done"),
         workspace_dir=str(tmp_path), usage_tracker=FakeUsage(), native_agents={},
         send=lambda frame: asyncio.sleep(0),
         create_task_branch=lambda title: asyncio.sleep(0, result=branch),
@@ -214,6 +224,13 @@ async def test_completed_worker_publishes_branch_progress_and_ready_commit(tmp_p
     assert all(branch_id == branch.id for branch_id, _ in branch_frames)
     assert branch_frames[0][1]["started_at"] > 0
     assert branch_frames[-1][1]["duration_ms"] == stored[0]["duration_ms"]
+    live = [frame["task"]["blocks"] for _, frame in branch_frames
+            if frame["type"] == "subagent" and frame["task"]["status"] == "running"]
+    assert any([block["kind"] for block in blocks] == ["tool", "reasoning"] for blocks in live)
+    work = stored[0]["blocks"]
+    assert [block["kind"] for block in work] == ["tool", "reasoning", "text"]
+    assert work[0]["tool"]["ended_at_ms"] == 100
+    assert work[1]["text"] == "Check the file.\n\nConfirm the result."
 
 
 async def test_persistent_branch_uses_explicit_names_and_saves_original_request(tmp_path, monkeypatch):

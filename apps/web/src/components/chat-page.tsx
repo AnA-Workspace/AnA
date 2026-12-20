@@ -7,13 +7,12 @@ import {
   type MessageBlock,
   type SubagentTask,
   type ToolEvent,
-  type ToolRun,
 } from "@/hooks/useChatSocket";
 import { AGENT_LABELS, type Agent } from "@/components/ui/agent-toggle";
 import { ApprovalCard } from "@/components/ui/approval-card";
 import { QuestionCard } from "@/components/ui/question-card";
 import { Markdown } from "@/components/markdown";
-import { ToolCalls } from "@/components/tool-calls";
+import { ToolCalls, type WorkBlock } from "@/components/tool-calls";
 import { fetchTurnDetail, type HistoryBlock, type HistoryTurn } from "@/lib/api";
 import { useTabs } from "@/components/tabs";
 import { agentHref } from "@/lib/workspace-routes";
@@ -102,42 +101,22 @@ export function toolRuns(turn: HistoryTurn): ToolEvent[][] {
   return runs;
 }
 
-/** A reply's blocks with runs of consecutive tool calls merged into one group.
- *
- *  The socket records one block per call, in the order things happened, which is
- *  what keeps a command sitting between the two things the agent said around it.
- *  Rendering that list one-block-at-a-time gave a separate card per call, each
- *  headed "도구 1회" — a turn that ran eight commands looked like eight
- *  one-command turns. Grouping only merges neighbours, so the ordering that
- *  matters is untouched. */
+/** Group adjacent work without moving it across narration or ANA notices. */
 type Grouped =
-  | { kind: "text"; text: string }
-  | { kind: "notice"; text: string }
-  | { kind: "reasoning"; text: string }
-  | { kind: "tools"; tools: ToolEvent[]; reasoning?: string }
-  /** A run history summarized: already one card, with its rows still on the
-   *  server. */
-  | { kind: "tool_run"; run: ToolRun; reasoning?: string };
+  | Extract<MessageBlock, { kind: "text" | "notice" }>
+  | { kind: "work"; blocks: WorkBlock[] };
 
 function groupBlocks(blocks: MessageBlock[]): Grouped[] {
   const grouped: Grouped[] = [];
   for (const block of blocks) {
-    if (block.kind === "tool_run") {
-      const last = grouped[grouped.length - 1];
-      const reasoning = last?.kind === "reasoning" ? grouped.pop() as Extract<Grouped, { kind: "reasoning" }> : undefined;
-      grouped.push({ ...block, reasoning: reasoning?.text });
-      continue;
-    }
-    if (block.kind === "text" || block.kind === "notice" || block.kind === "reasoning") {
+    if (block.kind === "notice" || (block.kind === "text" && block.text.trim())) {
       grouped.push(block);
       continue;
     }
+    if (block.kind === "text" || (block.kind === "reasoning" && !block.text.trim())) continue;
     const last = grouped[grouped.length - 1];
-    if (last?.kind === "tools") last.tools.push(block.tool);
-    else {
-      const reasoning = last?.kind === "reasoning" ? grouped.pop() as Extract<Grouped, { kind: "reasoning" }> : undefined;
-      grouped.push({ kind: "tools", tools: [block.tool], reasoning: reasoning?.text });
-    }
+    if (last?.kind === "work") last.blocks.push(block);
+    else grouped.push({ kind: "work", blocks: [block] });
   }
   return grouped;
 }
@@ -153,7 +132,7 @@ export function BlockList({
   startedAt,
   durationMs,
   loadFullInput,
-  loadRun,
+  loadRuns,
 }: {
   blocks: MessageBlock[];
   defaultToolsOpen?: boolean;
@@ -163,43 +142,23 @@ export function BlockList({
   /** Passed down to the tool card: a restored call carries only the
    *  label-sized part of its arguments until someone opens it. */
   loadFullInput?: (toolUseId: string) => Promise<Record<string, unknown> | null>;
-  /** Fetches the calls of a run that history only summarized. */
-  loadRun?: (run: ToolRun) => Promise<ToolEvent[]>;
+  /** Fetches all raw runs in the turn, indexed as in the history summaries. */
+  loadRuns?: () => Promise<ToolEvent[][]>;
 }) {
   const grouped = groupBlocks(blocks);
   // One stopwatch per reply: keep it on the latest work card even when the
   // agent is thinking or writing after its last call.
-  const workIndex = grouped.findLastIndex((block) => block.kind === "tools" || block.kind === "tool_run" || (block.kind === "reasoning" && !!block.text.trim()));
+  const workIndex = grouped.findLastIndex((block) => block.kind === "work");
   return (
     <>
       {grouped.map((block, index) =>
-        block.kind === "tool_run" ? (
+        block.kind === "work" ? (
           <ToolCalls
             key={index}
-            tools={[]}
-            run={block.run}
-            reasoning={block.reasoning}
-            loadRun={loadRun}
+            work={block.blocks}
+            loadRuns={loadRuns}
             loadFullInput={loadFullInput}
-            durationMs={index === workIndex ? durationMs : undefined}
-          />
-        ) : block.kind === "tools" ? (
-          <ToolCalls
-            key={index}
-            tools={block.tools}
-            reasoning={block.reasoning}
             defaultOpen={defaultToolsOpen}
-            active={running && index === workIndex}
-            toolActive={running && index === grouped.length - 1}
-            startedAt={startedAt}
-            durationMs={index === workIndex ? durationMs : undefined}
-            loadFullInput={loadFullInput}
-          />
-        ) : block.kind === "reasoning" ? (
-          <ToolCalls
-            key={index}
-            tools={[]}
-            reasoning={block.text}
             active={running && index === workIndex}
             toolActive={running && index === grouped.length - 1}
             startedAt={startedAt}
@@ -211,9 +170,7 @@ export function BlockList({
             <MarkerContent>{block.text}</MarkerContent>
           </Marker>
         ) : (
-          block.text.trim().length > 0 && (
-            <div key={index} data-answer-text><Markdown>{block.text}</Markdown></div>
-          )
+          <div key={index} data-answer-text><Markdown>{block.text}</Markdown></div>
         )
       )}
     </>
@@ -261,10 +218,9 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
     (turnId: number | undefined) =>
       turnId === undefined
         ? undefined
-        : async (run: ToolRun) => {
+        : async () => {
             const turn = await fetchTurnDetail(sessionId, turnId);
-            if (!turn) return [];
-            return toolRuns(turn)[run.index] ?? [];
+            return turn ? toolRuns(turn) : [];
           },
     [sessionId]
   );
@@ -625,7 +581,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
                         <div data-answer-message={sessionId} className="flex flex-col gap-2">
                           <BlockList
                             loadFullInput={fullInputLoader(message.turnId)}
-                            loadRun={runLoader(message.turnId)}
+                            loadRuns={runLoader(message.turnId)}
                             blocks={
                               message.blocks ?? [{ kind: "text" as const, text: message.text }]
                             }
@@ -667,7 +623,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
                       {task.blocks?.length ? (
                         <BlockList blocks={task.blocks} running={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} />
                       ) : task.tools?.length ? (
-                        <ToolCalls tools={task.tools} active={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} />
+                        <ToolCalls work={task.tools.map((tool) => ({ kind: "tool", tool }))} active={task.status === "running"} startedAt={task.startedAt} durationMs={task.duration_ms} />
                       ) : (
                         <p className="text-sm text-muted-foreground">하위 에이전트가 작업을 준비하는 중…</p>
                       )}

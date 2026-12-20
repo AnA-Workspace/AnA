@@ -282,6 +282,7 @@ async def _run_worker(
     prompt: str,
     *,
     on_text=None,
+    on_reasoning=None,
     on_tool=None,
     tracker=None,
     key: Optional[str] = None,
@@ -294,7 +295,8 @@ async def _run_worker(
 
     `on_text` receives the worker's narration as it streams, so its card can
     show what it is saying while it works rather than only a final answer that a
-    cut-off run never produces. `on_tool` receives the calls a CLI reports
+    cut-off run never produces. `on_reasoning` receives its thinking separately
+    from the answer returned to the lead. `on_tool` receives the calls a CLI reports
     itself, which for Cursor and OpenCode is the only place they are reported:
     the gate has no hook in those CLIs, so without this a worker on one of them
     showed narration and nothing it did. Every event also marks the worker as
@@ -319,6 +321,10 @@ async def _run_worker(
                     update = on_text(event.text)
                     if inspect.isawaitable(update):
                         await update
+            elif event.type == "reasoning" and event.text and on_reasoning is not None:
+                update = on_reasoning(event.text)
+                if inspect.isawaitable(update):
+                    await update
             elif event.type == "result":
                 # The result event is the CLI's final answer. Streaming text
                 # can contain earlier progress messages, or miss a final
@@ -357,7 +363,7 @@ async def _run_worker(
 
 async def _work_the_task(
     task, prompt, base_prompt, cwd, routes, worker_factory, writer,
-    *, card=None, tracker=None,
+    *, card=None, tracker=None, secrets=(),
 ):
     """Runs one task's worker, re-dispatching once when ANA's own check fails.
 
@@ -369,6 +375,12 @@ async def _work_the_task(
     run = None
     checked = None
     cooldowns = shared_cooldowns()
+
+    def report_reasoning(text):
+        text = mask_secrets(text, secrets)
+        timeline_blocks.append_reasoning(card.setdefault("blocks", []), text)
+        writer({"type": "reasoning", "text": text, "task_id": task.id})
+
     for attempt in range(verification.max_retries() + 1):
         for index, route in enumerate(routes):
             for_task = getattr(worker_factory, "for_task", None)
@@ -387,6 +399,7 @@ async def _work_the_task(
                     if card is not None
                     else None
                 ),
+                on_reasoning=report_reasoning if card is not None else None,
                 on_tool=(
                     (lambda tool: _worker_tool(writer, card, task, route.agent, tool))
                     if card is not None
@@ -1271,7 +1284,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                 try:
                     run, checked = await _work_the_task(
                         task, prompt, base_prompt, cwd, worker_routes, worker_factory, writer,
-                        card=card, tracker=activity,
+                        card=card, tracker=activity, secrets=configurable.get("secrets") or [],
                     )
                 finally:
                     if branch is not None:
