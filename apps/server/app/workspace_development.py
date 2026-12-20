@@ -11,12 +11,13 @@ from pydantic import BaseModel, Field
 
 from apps.server.app import workspace_github as forge, workspace_git as git
 from apps.server.app.workspace_import import token_for
+from apps.server.app.workspace_merge import merge_workspace
 from apps.server.app.workspace_dev_store import (
     read_settings, recent_activity, recent_tasks, record_activity, update_settings,
 )
 from apps.server.app.workspace_processes import PREVIEW_PORTS, check_key
 from packages.orchestrator import worktrees
-from packages.orchestrator.branch_store import create_branch, merge_branch
+from packages.orchestrator.branch_store import create_branch
 from packages.orchestrator.branches import BranchError
 from packages.orchestrator.workspaces import create_conversation, get_workspace
 
@@ -241,10 +242,10 @@ async def git_action(request: Request, workspace_id: str, body: GitAction) -> di
         if (await git.changes(workspace, "working"))["files"]:
             raise HTTPException(409, "브랜치의 변경 사항을 먼저 검토하고 커밋하세요.")
         try:
-            merged = await merge_branch(request.app.state.pool, workspace.id)
+            merged = await merge_workspace(request.app, workspace.id)
         except BranchError as exc:
             raise HTTPException(409, str(exc)) from exc
-        data = {"status": merged.status, "detail": merged.detail, "paths": list(merged.paths)}
+        data = merged.as_dict()
         if merged.status == "merged":
             parent = await find_workspace(request.app, workspace.parent_id)
             with contextlib.suppress(HTTPException):
@@ -252,7 +253,10 @@ async def git_action(request: Request, workspace_id: str, body: GitAction) -> di
     else:
         token = await token_for(request) if body.action in ("fetch", "pull", "push") else ""
         data = await git.git_action(workspace, body.action, body.path, body.message, token=token)
-    await record_activity(request.app.state.pool, workspace.id, body.action, data)
+    if data.get("retired"):
+        data.update(workspace_id=workspace.id, branch=workspace.branch)
+    activity_owner = workspace.parent_id if data.get("retired") else workspace.id
+    await record_activity(request.app.state.pool, activity_owner, body.action, data)
     return data
 
 

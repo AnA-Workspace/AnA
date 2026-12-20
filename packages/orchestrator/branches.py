@@ -40,6 +40,7 @@ import hashlib
 import os
 import shutil
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -96,6 +97,7 @@ class MergeOutcome:
     """`status` is one of:
 
     ready      — the worker commit is ready for the lead to merge
+    active    — the branch has work in progress
     merged     — the branch is in the project now
     empty      — the branch has nothing the project does not already have
     dirty      — the project has uncommitted changes; retry with commit_project
@@ -112,6 +114,10 @@ class MergeOutcome:
     commit: str = ""
     retired: bool = False
     retirement_error: str = ""
+
+    def as_dict(self) -> dict:
+        return {"status": self.status, "detail": self.detail, "paths": list(self.paths),
+                "retired": self.retired, "retirement_error": self.retirement_error}
 
 
 async def prepare_worktree(tree: worktrees.Worktree, message: str) -> MergeOutcome:
@@ -308,6 +314,7 @@ async def create(
 async def merge_into_project(
     checkout: BranchCheckout, message: str, *, commit_project: bool = False,
     verify_commands: tuple[str, ...] = (), require_clean: bool = False,
+    is_active: Callable[[], bool] = lambda: False,
 ) -> MergeOutcome:
     """Brings the branch's work into the project checkout.
 
@@ -320,6 +327,8 @@ async def merge_into_project(
 
     async with worktrees.merge_lock_for(checkout.path):
         async with worktrees.merge_lock_for(checkout.project):
+            if is_active():
+                return MergeOutcome(status="active", detail="브랜치 작업이 아직 진행 중입니다.")
             on = await worktrees.current_branch(checkout.project)
             if on != checkout.base_branch:
                 return MergeOutcome(
@@ -366,7 +375,10 @@ async def merge_into_project(
                 if ancestor != 1:
                     return MergeOutcome(status="failed", detail="작업 커밋과 대상 브랜치를 비교하지 못했습니다.")
             elif not await _has_anything_to_merge(checkout):
-                return MergeOutcome(status="empty")
+                code, commit = await worktrees.git("rev-parse", "HEAD", cwd=checkout.path)
+                if code:
+                    return MergeOutcome(status="failed", detail="작업 커밋을 확인하지 못했습니다.")
+                return MergeOutcome(status="empty", commit=commit)
 
             code, dirty = await worktrees.git(
                 "status", "--porcelain", cwd=checkout.project
@@ -382,6 +394,9 @@ async def merge_into_project(
 
             if not require_clean:
                 await worktrees.commit(_as_worktree(checkout), message)
+                code, commit = await worktrees.git("rev-parse", "HEAD", cwd=checkout.path)
+                if code:
+                    return MergeOutcome(status="failed", detail="작업 커밋을 확인하지 못했습니다.")
 
             if verify_commands:
                 from packages.orchestrator.verification import verify
@@ -395,6 +410,8 @@ async def merge_into_project(
                     conflicts = await conflicted_paths(checkout.path)
                     return MergeOutcome(status="conflict" if conflicts else "failed", detail=output[-2000:], paths=conflicts)
                 code, tested_head = await worktrees.git("rev-parse", "HEAD", cwd=checkout.path)
+                if code:
+                    return MergeOutcome(status="failed", detail="검증할 작업 커밋을 확인하지 못했습니다.")
                 for command in verify_commands:
                     checked = await verify(command, checkout.path)
                     if not checked.ran or not checked.passed:
@@ -403,16 +420,17 @@ async def merge_into_project(
                 dirty_code, dirty_after = await worktrees.git("status", "--porcelain", cwd=checkout.path)
                 if code or dirty_code or after_check != tested_head or dirty_after.strip():
                     return MergeOutcome(status="failed", detail="통합 검증 중 코드가 변경되었습니다. 변경을 검토하고 다시 검증하세요.")
-                if require_clean:
-                    commit = tested_head
+                commit = tested_head
 
+            if is_active():
+                return MergeOutcome(status="active", detail="브랜치 작업이 아직 진행 중입니다.")
             code, output = await worktrees.git(
-                *worktrees.IDENTITY, "merge", "--no-edit", "--no-ff", commit or checkout.branch,
+                *worktrees.IDENTITY, "merge", "--no-edit", "--no-ff", commit,
                 cwd=checkout.project,
             )
             if code == 0:
                 reachable, _ = await worktrees.git(
-                    "merge-base", "--is-ancestor", commit or checkout.branch, "HEAD",
+                    "merge-base", "--is-ancestor", commit, "HEAD",
                     cwd=checkout.project,
                 )
                 if reachable != 0:

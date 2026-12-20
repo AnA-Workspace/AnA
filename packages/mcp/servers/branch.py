@@ -136,7 +136,7 @@ TOOLS = [
                     "type": "boolean",
                     "description": (
                         "After success, remove the checkout and Git branch while retaining its conversation. "
-                        "Defaults to true for completed tracked workers and false for other branches. "
+                        "Defaults to true for owned branches merging into main and completed tracked workers. "
                         "Set false to keep the branch."
                     ),
                 },
@@ -311,12 +311,11 @@ def _call_tool(name: str, arguments: dict) -> dict:
             )
             message = _merge_text(outcome)
             if outcome.get("retired"):
-                message += " Worker branch retired and conversation preserved."
+                message += " Branch retired and conversation preserved."
             elif outcome.get("status") in ("merged", "empty"):
-                if outcome.get("retirement_error"):
-                    message += f" Branch retained: {outcome['retirement_error']}"
-                else:
-                    message += " Branch retained."
+                message += " Branch retained."
+            if outcome.get("retirement_error") and outcome["retirement_error"] != outcome.get("detail"):
+                message += f" Retirement: {outcome['retirement_error']}"
             return _text(message)
 
         if name == DELETE:

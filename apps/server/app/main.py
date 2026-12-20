@@ -25,6 +25,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from apps.server.app.capabilities import router as capabilities_router
 from apps.server.app.workspace_development import router as workspace_development_router
 from apps.server.app.workspace_processes import WorkspaceProcesses
+from apps.server.app.workspace_merge import merge_workspace
 from apps.server.app.workspace_files import router as workspace_files_router
 from apps.server.app import scheduler
 from apps.server.app.runners import RunnerRegistry
@@ -93,7 +94,6 @@ from packages.orchestrator.branch_store import (
     create_branch,
     delete_branch,
     delete_project_branches,
-    merge_branch,
 )
 from packages.orchestrator.workspaces import (
     SELF_WORKSPACE_ID,
@@ -443,6 +443,7 @@ class BranchMerge(BaseModel):
     # commits for it, so a project with uncommitted changes is the normal
     # case. The merge refuses it; this is the user saying "commit it first".
     commit_project: bool = False
+    retire: bool | None = None
 
 
 @app.post("/workspaces/{project_id}/branches")
@@ -494,10 +495,10 @@ async def merge_branch_endpoint(
     markers in the branch's own checkout, and handed to that branch's lead
     agent as a turn: it has the context of the work that conflicts, and its
     checkout is the only place the gate lets it work."""
-    pool = request.app.state.pool
+    options = body or BranchMerge()
     try:
-        outcome = await merge_branch(
-            pool, branch_id, commit_project=(body or BranchMerge()).commit_project
+        outcome = await merge_workspace(
+            request.app, branch_id, commit_project=options.commit_project, retire=options.retire,
         )
     except NoSuchBranch as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -512,7 +513,7 @@ async def merge_branch_endpoint(
     # turn for either would send it looking for work that is not there.
     if outcome.status == "conflict":
         detail = await _hand_conflict_to_branch(request.app, branch_id, outcome)
-    return {"status": outcome.status, "detail": detail, "paths": list(outcome.paths)}
+    return {**outcome.as_dict(), "detail": detail}
 
 
 async def _hand_conflict_to_branch(app_, branch_id: str, outcome) -> str:

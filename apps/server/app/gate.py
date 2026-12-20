@@ -8,13 +8,13 @@ or abandoned all leave the same trail (roadmap stage 3: "게이트 통과 시 �
 import contextlib
 import json
 import os
-from pathlib import Path
 import time
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from apps.server.app.workspace_merge import merge_workspace
 from packages.governance import audit
 from packages.observability.metrics import gate_wait_seconds, record_gate_decision
 from packages.governance.rules import ALLOW, ASK, DENY, Verdict, load_ruleset
@@ -29,11 +29,10 @@ from packages.orchestrator import timeline as timeline_blocks
 from packages.orchestrator.branch_names import conventional_problem
 from packages.orchestrator.branches import BranchError
 from packages.orchestrator.branch_store import (
+    NoSuchBranch,
     branch_capability,
     create_branch,
     delete_branch,
-    finish_delegated_branch,
-    merge_branch,
 )
 from packages.orchestrator.workspaces import (
     get_workspace,
@@ -609,75 +608,17 @@ async def gate_merge_branch(
     x_ana_gate_token: str = Header(default=""),
 ) -> dict:
     session, project = await _branch_context(request, x_ana_gate_token, mutating=True)
-    branch = await _branch_in_project(request, project, branch_id)
     options = body or BranchMergeRequest()
-    marker = Path(branch.path) / ".ana" / "delegation-running.json"
-    task = None
-
-    def is_active() -> bool:
-        if task is not None and task["status"] not in ("done", "integrated"):
-            return True
-        runner = request.app.state.runners.get(branch.id)
-        if runner is not None and runner.busy:
-            return True
-        try:
-            saved = json.loads(marker.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return False
-        except (ValueError, OSError):
-            return True
-        return not isinstance(saved, dict) or "result" not in saved
-
-    if is_active():
-        raise HTTPException(status_code=409, detail="브랜치 작업이 아직 진행 중입니다.")
-    coordinator = session.project
-    integration_options = {}
-    if coordinator is not None:
-        await coordinator.load()
-        matching_tasks = [t for t in coordinator.state["tasks"].values()
-                          if t.get("workspace_id") == branch.id]
-        # JSONB does not preserve insertion order after a runner restarts.
-        # Reassigning a checkout marks its previous records superseded.
-        current = [t for t in matching_tasks if t["status"] != "superseded"]
-        if matching_tasks and (not current or any(t["status"] not in ("done", "integrated") for t in current)):
-            raise HTTPException(status_code=409, detail="최신 요구사항의 작업 완료를 기다려야 합니다.")
-        # Workspace IDs are reusable after retirement. Historical tasks must
-        # not opt a newly created manual branch into retirement.
-        task = next((t for t in current if not t.get("retired")), None)
-        if task is not None:
-            goal = coordinator.state["goals"][task["goal_id"]]
-            commands = tuple(dict.fromkeys(c for c in (task.get("verify"), goal.get("verify")) if c))
-            if commands:
-                integration_options["verify_commands"] = commands
-    retire = options.retire if options.retire is not None else task is not None
-    if retire:
-        outcome = await finish_delegated_branch(
-            request.app.state.pool, branch.id, branch.name, commit_project=options.commit_project,
-            cleanup_only=task is not None and task["status"] == "integrated",
-            is_active=is_active,
-            **integration_options,
+    try:
+        outcome = await merge_workspace(
+            request.app, branch_id, commit_project=options.commit_project,
+            retire=options.retire, lead=session, project_id=project.id,
         )
-    else:
-        outcome = await merge_branch(
-            request.app.state.pool, branch.id, commit_project=options.commit_project,
-            **integration_options,
-        )
-    if task is not None:
-        if outcome.status in ("merged", "empty"):
-            task["status"] = "integrated"
-            task.pop("integration_error", None)
-            if outcome.retired:
-                task["retired"] = True
-        else:
-            task["integration_error"] = outcome.detail
-        await coordinator.save()
-    return {
-        "status": outcome.status,
-        "detail": outcome.detail,
-        "paths": list(outcome.paths),
-        "retired": outcome.retired,
-        "retirement_error": outcome.retirement_error,
-    }
+    except NoSuchBranch as exc:
+        raise HTTPException(status_code=404, detail="no such branch") from exc
+    if outcome.status == "active":
+        raise HTTPException(status_code=409, detail=outcome.detail)
+    return outcome.as_dict()
 
 
 @router.delete("/gate/branches/{branch_id}")

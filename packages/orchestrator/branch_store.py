@@ -6,13 +6,15 @@ both, so "create a branch" means one checkout and one row, and a half-done
 create leaves neither.
 """
 import contextlib
+import logging
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
+from psycopg import AsyncConnection, Error as DatabaseError
 from psycopg_pool import AsyncConnectionPool
 
 from packages.orchestrator import branches, worktrees
@@ -185,14 +187,41 @@ async def _branch_and_project(
 
 async def merge_branch(
     pool: AsyncConnectionPool, branch_id: str, *, commit_project: bool = False,
-    verify_commands: tuple[str, ...] = (),
+    verify_commands: tuple[str, ...] = (), retire: bool = False, require_clean: bool = False,
+    cleanup_only: bool = False, is_active: Callable[[], bool] = lambda: False,
+    message: str = "",
+    record_retirement: Callable[[AsyncConnection], Awaitable[None]] | None = None,
 ) -> MergeOutcome:
+    """Merge the workspace, optionally retiring its owned checkout and keeping its turns."""
     branch, project = await _branch_and_project(pool, branch_id)
-    return await branches.merge_into_project(
-        checkout_for(project, branch),
-        f"ANA: 「{branch.name}」 브랜치 작업",
-        commit_project=commit_project, verify_commands=verify_commands,
-    )
+    checkout = checkout_for(project, branch)
+    if is_active():
+        return MergeOutcome(status="active", detail="브랜치 작업이 아직 진행 중입니다.")
+    if cleanup_only:
+        # An integrated task may now contain unrelated commits. A retry is
+        # for cleanup only and must never merge them into the project.
+        outcome = MergeOutcome(status="empty")
+    else:
+        outcome = await branches.merge_into_project(
+            checkout, message or f"ANA: 「{branch.name}」 브랜치 작업", commit_project=commit_project,
+            verify_commands=verify_commands, require_clean=require_clean, is_active=is_active,
+        )
+    if not retire or outcome.status not in ("merged", "empty"):
+        return outcome
+    try:
+        async with worktrees.merge_lock_for(checkout.path), worktrees.merge_lock_for(project.path):
+            await _retire_branch(pool, branch, checkout, outcome, is_active, record_retirement)
+    except BranchError as exc:
+        if cleanup_only:
+            return MergeOutcome(status="failed", detail=str(exc), retirement_error=str(exc))
+        return replace(outcome, retirement_error=str(exc))
+    except DatabaseError:
+        logging.getLogger(__name__).exception("Could not record retirement for %s", branch.id)
+        return replace(outcome, retirement_error="작업 브랜치 정리를 데이터베이스에 기록하지 못했습니다.")
+    except OSError:
+        logging.getLogger(__name__).exception("Could not retire %s", branch.id)
+        return replace(outcome, retirement_error="작업 브랜치 체크아웃을 정리하지 못했습니다.")
+    return replace(outcome, retired=True)
 
 
 async def prepare_delegated_branch(
@@ -208,30 +237,11 @@ async def finish_delegated_branch(
     verify_commands: tuple[str, ...] = (), cleanup_only: bool = False,
     is_active: Callable[[], bool] = lambda: False,
 ) -> MergeOutcome:
-    """Merge on the lead's explicit request, then retire the branch and keep its turns."""
-    branch, project = await _branch_and_project(pool, branch_id)
-    checkout = checkout_for(project, branch)
-    if is_active():
-        return MergeOutcome(status="failed", detail="브랜치 작업이 아직 진행 중입니다.")
-    if cleanup_only:
-        # An integrated task may now contain unrelated commits. A retry is
-        # for cleanup only and must never merge them into the project.
-        outcome = MergeOutcome(status="empty")
-    else:
-        outcome = await branches.merge_into_project(
-            checkout, f"ANA delegate: {title}", commit_project=commit_project,
-            verify_commands=verify_commands, require_clean=True,
-        )
-    if outcome.status not in ("merged", "empty"):
-        return outcome
-    try:
-        async with worktrees.merge_lock_for(checkout.path), worktrees.merge_lock_for(project.path):
-            await _retire_delegated_branch(pool, branch, checkout, outcome.commit, is_active)
-    except BranchError as exc:
-        if cleanup_only:
-            return MergeOutcome(status="failed", detail=str(exc), retirement_error=str(exc))
-        return replace(outcome, retirement_error=str(exc))
-    return replace(outcome, retired=True)
+    return await merge_branch(
+        pool, branch_id, commit_project=commit_project, verify_commands=verify_commands,
+        retire=True, require_clean=True, cleanup_only=cleanup_only, is_active=is_active,
+        message=f"ANA delegate: {title}",
+    )
 
 
 DELEGATION_MARKER = ".ana/delegation-running.json"
@@ -300,11 +310,13 @@ def _has_data_git_may_omit(root: Path) -> bool:
     return False
 
 
-async def _retire_delegated_branch(
-    pool: AsyncConnectionPool, branch: Workspace, checkout: BranchCheckout, merged_commit: str,
+async def _retire_branch(
+    pool: AsyncConnectionPool, branch: Workspace, checkout: BranchCheckout, outcome: MergeOutcome,
     is_active: Callable[[], bool],
+    record_retirement: Callable[[AsyncConnection], Awaitable[None]] | None,
 ) -> None:
-    if (branch.checkout_ownership != "branch" or not Path(checkout.path).is_dir()
+    if (branch.checkout_ownership != "branch" or checkout.branch == checkout.base_branch
+            or not Path(checkout.path).is_dir()
             or await worktrees.current_branch(checkout.path) != checkout.branch):
         raise BranchError("작업 브랜치 체크아웃이 변경되어 보존했습니다.")
     if await worktrees.current_branch(checkout.project) != checkout.base_branch:
@@ -313,10 +325,15 @@ async def _retire_delegated_branch(
     ancestor, _ = await worktrees.git(
         "merge-base", "--is-ancestor", commit, f"refs/heads/{checkout.base_branch}", cwd=checkout.project,
     )
-    if ancestor != 0 or (merged_commit and commit != merged_commit):
+    if ancestor != 0 or (outcome.commit and commit != outcome.commit):
         raise BranchError("작업 브랜치에 병합되지 않았거나 병합 후 변경된 커밋이 있어 보존했습니다.")
     if not await branches.clean_checkout(checkout.path):
         raise BranchError("작업 브랜치에 커밋하지 않은 변경이 있어 보존했습니다.")
+    code, git_dir = await worktrees.git("rev-parse", "--absolute-git-dir", cwd=checkout.path)
+    if code or any((Path(git_dir) / state).exists() for state in (
+        "rebase-apply", "rebase-merge", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+    )):
+        raise BranchError("작업 브랜치에 진행 중인 Git 작업이 있어 보존했습니다.")
     code, ignored = await worktrees.git(
         "ls-files", "--others", "--ignored", "--exclude-standard", "-z", cwd=checkout.path,
         path_output=True,
@@ -328,7 +345,11 @@ async def _retire_delegated_branch(
         raise BranchError("작업 브랜치에 Git이 추적하지 않는 데이터가 있어 보존했습니다.")
 
     async with pool.connection() as conn, conn.transaction():
-        row = await conn.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (branch.id,))
+        row = await conn.execute(
+            "SELECT 1 FROM workspaces WHERE id = %s AND path = %s AND branch = %s "
+            "AND parent_id = %s AND checkout_ownership = 'branch' FOR UPDATE",
+            (branch.id, checkout.path, checkout.branch, branch.parent_id),
+        )
         if not await row.fetchone():
             raise NoSuchBranch("작업 브랜치 워크스페이스를 찾을 수 없습니다.")
         # Do not orphan nested workspaces or cascade away their chat rows.
@@ -338,6 +359,16 @@ async def _retire_delegated_branch(
         )
         if await children.fetchone():
             raise BranchError("작업 브랜치에 연결된 워크스페이스가 있어 보존했습니다.")
+        if record_retirement is not None:
+            await record_retirement(conn)
+        # Write history before touching Git. A Git refusal rolls these writes back.
+        await conn.execute(
+            """UPDATE turns SET thread_id = %s,
+                      meta = coalesce(meta, '{}'::jsonb) ||
+                             jsonb_build_object('delegated_branch', %s::text)
+               WHERE thread_id = %s""",
+            (branch.parent_id, branch.id, branch.id),
+        )
         if is_active():
             raise BranchError("브랜치 작업이 아직 진행 중입니다.")
         code, output = await worktrees.git("worktree", "remove", checkout.path, cwd=checkout.project)
@@ -349,15 +380,6 @@ async def _retire_delegated_branch(
         )
         if code:
             raise BranchError(f"브랜치 참조를 삭제하지 못했습니다: {output[-500:]}")
-        # Keep worker turns reachable in the originating workspace. Do not purge
-        # checkpoints or other history under the original conversation ID.
-        await conn.execute(
-            """UPDATE turns SET thread_id = %s,
-                      meta = coalesce(meta, '{}'::jsonb) ||
-                             jsonb_build_object('delegated_branch', %s::text)
-               WHERE thread_id = %s""",
-            (branch.parent_id, branch.id, branch.id),
-        )
         await conn.execute("DELETE FROM workspaces WHERE id = %s", (branch.id,))
 
 
