@@ -144,7 +144,7 @@ async def create(workspace: str, task_id: str, *, thread_id: str = "") -> Option
         return None
     # An empty repository has no commit to branch from. `git worktree add`
     # would fail; sharing the directory is the honest fallback.
-    code, _ = await _git("rev-parse", "--verify", "HEAD", cwd=workspace)
+    code, base_commit = await _git("rev-parse", "--verify", f"refs/heads/{base}^{{commit}}", cwd=workspace)
     if code != 0:
         return None
 
@@ -163,7 +163,7 @@ async def create(workspace: str, task_id: str, *, thread_id: str = "") -> Option
     path.parent.mkdir(parents=True, exist_ok=True)
     await _exclude_worktrees(workspace)
     code, output = await _git(
-        "worktree", "add", "--force", "-B", branch, str(path), "HEAD", cwd=workspace
+        "worktree", "add", "-b", branch, str(path), base_commit, cwd=workspace
     )
     if code != 0:
         return None

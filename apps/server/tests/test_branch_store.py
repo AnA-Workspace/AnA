@@ -2,12 +2,14 @@
 import os
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from packages.memory.db import EMBEDDING_DIMENSIONS
 
 from packages.orchestrator.branches import BranchError
+from packages.orchestrator import branch_store
 from packages.orchestrator.branch_store import (
     create_branch,
     delete_branch,
@@ -104,7 +106,7 @@ async def test_delegated_branch_starts_from_calling_branch_and_merges_back(works
     _git("add", "parent.txt", cwd=parent_path)
     _git("commit", "-m", "parent work", cwd=parent_path)
 
-    child = await create_branch(workspace_pool, project_id=parent.id, name="worker", allow_nested=True)
+    child = await create_branch(workspace_pool, project_id=parent.id, name="worker", allow_nested=True, delegated=True)
     assert child.parent_id == parent.id
     assert child.base_branch == parent.branch
     assert (Path(child.path) / "parent.txt").read_text() == "parent"
@@ -113,6 +115,33 @@ async def test_delegated_branch_starts_from_calling_branch_and_merges_back(works
     assert (await merge_branch(workspace_pool, child.id)).status == "merged"
     assert (parent_path / "worker.txt").read_text() == "worker"
     assert not (repo / "worker.txt").exists()
+
+
+async def test_delegated_creation_leaves_the_parent_index_and_worktree_alone(repo, monkeypatch):
+    from packages.orchestrator.workspaces import Workspace
+
+    project = Workspace(id="proj", name="proj", path=str(repo))
+    lookup = AsyncMock(side_effect=lambda _pool, ident: project if ident == project.id else None)
+    register = AsyncMock(side_effect=lambda _pool, **fields: Workspace(id=fields.pop("workspace_id"), **fields))
+    monkeypatch.setattr(branch_store, "get_workspace", lookup)
+    monkeypatch.setattr(branch_store, "create_workspace", register)
+    base = _git("rev-parse", "HEAD", cwd=repo)
+    (repo / "a.txt").write_text("staged\n")
+    _git("add", "a.txt", cwd=repo)
+    (repo / "a.txt").write_text("unstaged\n")
+    (repo / "untracked.txt").write_text("private\n")
+    before = _git("status", "--porcelain=v1", cwd=repo)
+
+    branch = await create_branch(None, project_id=project.id, name="worker", delegated=True)
+
+    assert branch.compare_ref == _git("rev-parse", "HEAD", cwd=branch.path) == base
+    assert _git("rev-parse", "HEAD", cwd=repo) == base
+    assert _git("status", "--porcelain=v1", cwd=repo) == before
+    assert _git("show", ":a.txt", cwd=repo) == "staged"
+    assert (repo / "a.txt").read_text() == "unstaged\n"
+    assert (repo / "untracked.txt").read_text() == "private\n"
+    assert (Path(branch.path) / "a.txt").read_text() == "base\n"
+    assert not (Path(branch.path) / "untracked.txt").exists()
 
 
 async def test_completed_delegation_commits_merges_and_preserves_turn_history(workspace_pool, repo):

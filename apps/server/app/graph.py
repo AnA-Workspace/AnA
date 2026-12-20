@@ -363,7 +363,7 @@ async def _run_worker(
 
 async def _work_the_task(
     task, prompt, base_prompt, cwd, routes, worker_factory, writer,
-    *, card=None, tracker=None, secrets=(),
+    *, card=None, tracker=None, secrets=(), checkout=None,
 ):
     """Runs one task's worker, re-dispatching once when ANA's own check fails.
 
@@ -383,6 +383,13 @@ async def _work_the_task(
 
     for attempt in range(verification.max_retries() + 1):
         for index, route in enumerate(routes):
+            if checkout is not None:
+                try:
+                    await checkout()
+                except branches.BranchError as exc:
+                    run = run or WorkerRun()
+                    run.extras["preparation"] = {"status": "failed", "stage": "startup", "detail": str(exc)}
+                    return run, checked
             for_task = getattr(worker_factory, "for_task", None)
             arguments = (route.agent, route.model, route.effort, task.scope, cwd)
             adapter = for_task(task.id, *arguments) if for_task is not None else worker_factory(*arguments)
@@ -409,6 +416,7 @@ async def _work_the_task(
                 key=task.id,
             )
             run.extras["agent"] = route.agent
+            run.extras["execution"] = {"status": "error" if run.failed or run.error else "done", "error": run.error}
             if card is not None:
                 card["tier"] = route.tier
             if not run.model:
@@ -437,7 +445,20 @@ async def _work_the_task(
             break
         if not task.verify:
             break
+        if checkout is not None:
+            try:
+                checked_head = await checkout()
+            except branches.BranchError as exc:
+                run.extras["preparation"] = {"status": "failed", "stage": "integration", "detail": str(exc)}
+                break
         checked = await verification.verify(task.verify, cwd or ".")
+        if checkout is not None:
+            try:
+                if await checkout() != checked_head:
+                    raise branches.BranchError("검증 중 작업 커밋이 변경되었습니다.")
+            except branches.BranchError as exc:
+                run.extras["preparation"] = {"status": "failed", "stage": "integration", "detail": str(exc)}
+                break
         if not checked.failed or not checked.retryable or attempt >= verification.max_retries():
             break
         # The check is the fact; the worker's summary is a claim. Send it back
@@ -1191,6 +1212,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
             cards = configurable.get("native_agents")
 
             async def run_worker(task, upstream=()):
+                secrets = configurable.get("secrets") or []
                 failed_dependencies = [need for need in task.needs
                                        if need in finished and finished[need].status != "done"]
                 if failed_dependencies:
@@ -1216,13 +1238,50 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                     raise RuntimeError(f"「{worker_tier or '기본 자동'}」에서 사용할 수 있는 하위 에이전트가 없습니다.")
                 worker_route = worker_routes[0]
                 create_branch = configurable.get("create_task_branch")
-                branch = await create_branch(task.title, task.branch, task.prompt) if create_branch else None
+                try:
+                    branch = await create_branch(task.title, task.branch, task.prompt) if create_branch else None
+                except Exception as exc:
+                    detail = mask_secrets(str(exc), secrets)
+                    return WorkerRun(extras={"preparation": {"status": "failed", "stage": "startup", "detail": detail}})
                 tree = (
                     await worktrees.create(workspace_dir, task.id, thread_id=thread_id)
                     if workspace_dir and create_branch is None
                     else None
                 )
                 cwd = branch.path if branch is not None else (tree.path if tree is not None else workspace_dir)
+                isolated_checkout = branch or tree
+                base_commit = ""
+                worker_base_commit = ""
+
+                async def checkout():
+                    return await branches.checkout_head(cwd, isolated_checkout.branch,
+                                                        base_commit=worker_base_commit or base_commit,
+                                                        project=workspace_dir or "")
+
+                def startup_failure(exc, *, checked_out=False):
+                    detail = mask_secrets(str(exc), secrets)
+                    evidence = {"status": "failed", "stage": "startup", "detail": detail}
+                    extras = {"preparation": evidence, "base_commit": base_commit}
+                    if isolated_checkout is not None:
+                        extras["branch"] = isolated_checkout.branch
+                    if branch is not None:
+                        extras["workspace_id"] = branch.id
+                        release = configurable.get("release_task_branch")
+                        if checked_out and release is not None:
+                            release(branch.path, extras)
+                    return WorkerRun(extras=extras)
+
+                if isolated_checkout is not None:
+                    try:
+                        base_commit = await checkout()
+                        registered_base = getattr(branch, "compare_ref", "")
+                        if registered_base and base_commit != registered_base:
+                            raise branches.BranchError("새 작업 브랜치의 HEAD가 등록된 기준 커밋과 다릅니다.")
+                        mark = configurable.get("mark_task_branch")
+                        if branch is not None and mark is not None:
+                            mark(branch, task.title, base_commit)
+                    except (branches.BranchError, OSError) as exc:
+                        return startup_failure(exc)
                 # `upstream` is what the supervisor waited for *in this round*.
                 # A task planned in a later round can depend on one that already
                 # finished, so those results are carried in from `finished` —
@@ -1244,20 +1303,27 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                 dependencies.update({need: finished[need].as_dict()
                                      for need in task.needs if need in finished})
                 for dependency in dependencies.values():
-                    branch_ref = dependency.get("commit") or dependency.get("branch")
+                    branch_ref = dependency.get("commit")
                     if branch_ref and cwd:
+                        if isolated_checkout is not None:
+                            try:
+                                await checkout()
+                            except branches.BranchError as exc:
+                                return startup_failure(exc)
                         code, output = await worktrees.git(
                             *worktrees.IDENTITY, "merge", "--no-edit", branch_ref, cwd=cwd,
                         )
                         if code:
                             await worktrees.git("merge", "--abort", cwd=cwd)
-                            release = configurable.get("release_task_branch")
-                            if branch is not None and release is not None:
-                                release(branch.path)
-                            raise RuntimeError(
+                            return startup_failure(
                                 f"선행 작업 병합 실패: {branch_ref}. "
-                                f"보존된 작업 위치: {cwd}. {output[-2000:]}"
+                                f"보존된 작업 위치: {cwd}. {output[-2000:]}", checked_out=True,
                             )
+                if isolated_checkout is not None:
+                    try:
+                        worker_base_commit = await checkout()
+                    except branches.BranchError as exc:
+                        return startup_failure(exc)
                 prompt = base_prompt
                 run = None
                 checked = None
@@ -1284,56 +1350,77 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                 try:
                     run, checked = await _work_the_task(
                         task, prompt, base_prompt, cwd, worker_routes, worker_factory, writer,
-                        card=card, tracker=activity, secrets=configurable.get("secrets") or [],
+                        card=card, tracker=activity, secrets=secrets,
+                        checkout=checkout if isolated_checkout is not None else None,
                     )
+                    prepared = run.extras.get("preparation", {})
+                    if isolated_checkout is not None and not prepared and not run.failed and not run.error:
+                        try:
+                            record["completion_head"] = await checkout()
+                        except branches.BranchError as exc:
+                            prepared = {"status": "failed", "stage": "integration", "detail": str(exc)}
                 finally:
                     if branch is not None:
                         save = configurable.get("save_branch_turn")
                         if save is not None:
                             status = "error" if run is None or run.failed else "done"
-                            record = {**(card or {}), "status": status,
+                            record = {**(card or {}), **record, "status": status,
+                                      "base_commit": base_commit, "worker_base_commit": worker_base_commit,
                                       "error": (run.error if run is not None else "작업이 중단되었습니다.")}
                             output = mask_secrets(
                                 (run.output if run is not None else "") or "".join(
                                     b.get("text", "") for b in record.get("blocks", []) if b.get("kind") == "text"
-                                ), configurable.get("secrets") or [])
-                            record["error"] = mask_secrets(record["error"] or "", configurable.get("secrets") or [])
+                                 ), secrets)
+                            record["error"] = mask_secrets(record["error"] or "", secrets)
                             try:
                                 await save(branch, task.prompt, output, record)
                             except Exception as exc:
                                 record["history_error"] = True
-                                if run is not None:
-                                    run.error = f"{run.error or ''}\n브랜치 대화 저장 실패: {mask_secrets(str(exc), configurable.get('secrets') or [])}".strip()
-                if run is not None and not run.failed and not (checked and checked.failed):
+                                if run is not None and not prepared:
+                                    prepared = {"status": "failed", "stage": "integration", "detail":
+                                                f"브랜치 대화 저장 실패: {mask_secrets(str(exc), secrets)}"}
+                if run is not None and not run.failed and not run.error and not prepared and (checked is None or checked.passed):
                     try:
                         prepare = configurable.get("prepare_task_branch")
                         if branch is not None and prepare is not None:
                             prepared = await prepare(branch, task.title, record)
                         elif tree is not None:
-                            outcome = await branches.prepare_worktree(tree, f"ANA {task.id}: {task.title}")
+                            outcome = await branches.prepare_worktree(
+                                tree, f"ANA {task.id}: {task.title}", base_commit=worker_base_commit,
+                                expected_head=record.get("completion_head", ""),
+                            )
                             prepared = {"status": outcome.status, "detail": outcome.detail, "commit": outcome.commit}
+                        if prepared.get("status") in ("ready", "empty") and prepared.get("commit") != await checkout():
+                            raise branches.BranchError("준비된 작업 커밋과 현재 브랜치 커밋이 다릅니다.")
                     except Exception as exc:
                         prepared = {"status": "failed", "detail": str(exc)}
-                    if prepared and prepared["status"] not in ("ready", "empty"):
-                        run.failed = True
-                        run.error = f"작업 브랜치 준비 실패: {prepared.get('detail') or prepared['status']}"
+                    if prepared:
+                        prepared = {**prepared, "stage": "integration"}
                 if run is not None and run.output:
                     # Masked before it goes anywhere: the next task's prompt,
                     # the synthesis, the transcript and the turns table all
                     # read this string.
-                    run.output = mask_secrets(run.output, configurable.get("secrets") or [])
+                    run.output = mask_secrets(run.output, secrets)
+                if run is not None and run.extras.get("execution"):
+                    run.extras["execution"]["error"] = mask_secrets(run.error or "", secrets)
+                if run is not None and prepared.get("detail"):
+                    prepared["detail"] = mask_secrets(prepared["detail"], secrets)
                 if run is not None and (branch is not None or tree is not None):
                     branch_name = branch.branch if branch is not None else tree.branch
                     workspace_id = branch.id if branch is not None else ""
-                    release = configurable.get("release_task_branch")
-                    if branch is not None and release is not None:
-                        release(branch.path)
                     notice = branches.task_branch_notice(branch_name, workspace_id, prepared)
                     run.output = f"{run.output or ''}\n\n{notice}".strip()
                     run.extras["branch"] = branch_name
-                    run.extras["commit"] = prepared.get("commit")
+                    run.extras["base_commit"] = base_commit
+                    run.extras["worker_base_commit"] = worker_base_commit
+                    run.extras["preparation"] = prepared or None
+                    run.extras["commit"] = prepared.get("commit") if prepared.get("status") in ("ready", "empty") else None
                     if workspace_id:
                         run.extras["workspace_id"] = workspace_id
+                        release = configurable.get("release_task_branch")
+                        if release is not None:
+                            release(branch.path, {"preparation": prepared, "commit": run.extras["commit"],
+                                                  "verify": task.verify})
                 if checked is not None and run is not None:
                     run.extras["verification"] = checked.as_dict()
                 if card is not None and run is not None:

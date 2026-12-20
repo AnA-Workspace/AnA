@@ -38,8 +38,10 @@ async def merge_workspace(app, branch_id: str, *, commit_project: bool = False,
     processes = getattr(app.state, "workspace_processes", None)
     marker = Path(branch.path) / DELEGATION_MARKER
     records = []
+    planned = None
 
     def is_active() -> bool:
+        nonlocal planned
         if any(task["status"] not in ("done", "integrated") for _, _, task, _ in records):
             return True
         runner = runners.get(branch.id)
@@ -51,10 +53,17 @@ async def merge_workspace(app, branch_id: str, *, commit_project: bool = False,
         try:
             saved = json.loads(marker.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return False
+            return planned is not None
         except (ValueError, OSError):
             return True
-        return not isinstance(saved, dict) or "result" not in saved
+        if not isinstance(saved, dict) or "result" not in saved:
+            return True
+        if saved.get("planned"):
+            evidence = saved["result"] if isinstance(saved["result"], dict) else {}
+            if planned is not None and evidence != planned:
+                return True
+            planned = evidence
+        return planned is not None and not saved.get("planned")
 
     if is_active():
         return MergeOutcome(status="active", detail="브랜치 작업이 아직 진행 중입니다.")
@@ -88,13 +97,28 @@ async def merge_workspace(app, branch_id: str, *, commit_project: bool = False,
 
     if (has_history and not has_current) or is_active():
         return MergeOutcome(status="active", detail="최신 요구사항의 작업 완료를 기다려야 합니다.")
+    candidates = [task for _, _, task, _ in records if task["status"] == "done"]
+    if planned is not None and not records:
+        if not planned.get("commit"):
+            return MergeOutcome(status="failed", detail="병합할 작업 커밋이 준비되지 않았습니다.")
+        candidates.append(planned)
+    commits = set()
+    for task in candidates:
+        prepared = task.get("preparation")
+        if prepared and (prepared.get("status") not in ("ready", "empty") or not task.get("commit")):
+            return MergeOutcome(status="failed", detail="병합할 작업 커밋이 준비되지 않았습니다.")
+        if task.get("commit"):
+            commits.add(task["commit"])
+    if len(commits) > 1:
+        return MergeOutcome(status="failed", detail="기록된 작업 커밋이 일치하지 않습니다.")
     require_clean = bool(lead and retire is True)
     if retire is None:
         retire = (branch.base_branch == "main" and branch.checkout_ownership == "branch") or bool(lead and records)
     require_clean = require_clean or bool(records and (retire or not lead))
-    cleanup_only = retire and bool(records) and all(task["status"] == "integrated" for _, _, task, _ in records)
-    commands = tuple(dict.fromkeys(command for _, _, task, goal in records
-                                   for command in (task.get("verify"), goal.get("verify")) if command))
+    cleanup_only = bool(records) and all(task["status"] == "integrated" for _, _, task, _ in records)
+    commands = tuple(dict.fromkeys(command for task, goal in (
+        [(task, goal) for _, _, task, goal in records] or [(planned or {}, {})]
+    ) for command in (task.get("verify"), goal.get("verify")) if command))
 
     async def record_retirement(conn):
         await _record_integration(conn, records, {"status": "integrated", "retired": True})
@@ -107,9 +131,10 @@ async def merge_workspace(app, branch_id: str, *, commit_project: bool = False,
             )
 
     outcome = await merge_branch(
-        pool, branch.id, commit_project=commit_project, verify_commands=commands,
+        pool, branch.id, commit_project=commit_project and not (records or planned is not None), verify_commands=commands,
         retire=retire, require_clean=require_clean,
         cleanup_only=cleanup_only, is_active=is_active,
+        expected_commit=next(iter(commits), ""),
         record_retirement=record_retirement if records else None,
     )
     if outcome.status == "active":

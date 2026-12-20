@@ -391,3 +391,38 @@ async def test_combined_verification_precedes_successful_integration(repo, monke
     result = await branches.merge_into_project(checkout, "integrate", verify_commands=("pytest",))
     assert result.status == "merged"
     assert (repo / "feature.txt").read_text() == "worker"
+
+
+async def test_merge_rejects_work_added_after_preparation(repo):
+    checkout = await branches.create(str(repo), "verified")
+    base = _git("rev-parse", "HEAD", cwd=repo)
+    (Path(checkout.path) / "feature.txt").write_text("worker")
+    prepared = await branches.prepare_worktree(branches._as_worktree(checkout), "worker", base_commit=base)
+    assert prepared.status == "ready"
+    _git("commit", "--allow-empty", "-m", "new commit after review", cwd=checkout.path)
+    (repo / "user.txt").write_text("keep me")
+
+    result = await branches.merge_into_project(checkout, "integrate", expected_commit=prepared.commit)
+
+    assert result.status == "failed" and "준비된 작업 커밋" in result.detail
+    assert _git("rev-parse", "HEAD", cwd=repo) == base
+    assert (repo / "user.txt").read_text() == "keep me"
+    assert not (repo / "feature.txt").exists()
+
+
+async def test_preparation_does_not_commit_work_when_expected_head_changed(repo):
+    checkout = await branches.create(str(repo), "verified")
+    original = _git("rev-parse", "HEAD", cwd=checkout.path)
+    _git("commit", "--allow-empty", "-m", "after CLI", cwd=checkout.path)
+    current = _git("rev-parse", "HEAD", cwd=checkout.path)
+    pending = Path(checkout.path) / "pending.txt"
+    pending.write_text("preserve")
+
+    result = await branches.prepare_worktree(
+        branches._as_worktree(checkout), "worker", base_commit=original, expected_head=original,
+    )
+
+    assert result.status == "failed" and not result.commit
+    assert _git("rev-parse", "HEAD", cwd=checkout.path) == current
+    assert pending.read_text() == "preserve"
+    assert "?? pending.txt" in _git("status", "--porcelain", cwd=checkout.path)
