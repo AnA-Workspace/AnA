@@ -130,8 +130,6 @@ export type ChatMessage = {
   /** The model that actually answered, when the CLI reported one. */
   model?: string;
   blocks?: MessageBlock[];
-  /** The agent's thinking, when the CLI reported any. */
-  reasoning?: string;
   /** The sub-agent fan-out this turn ran, restored from history too — a
    *  reopened conversation should show the work, not just the answer. */
   plan?: PlanState;
@@ -394,6 +392,13 @@ function appendTool(blocks: MessageBlock[], tool: ToolEvent): MessageBlock[] {
   return next;
 }
 
+function appendReasoning(blocks: MessageBlock[], text: string): MessageBlock[] {
+  const last = blocks.at(-1);
+  return last?.kind === "reasoning"
+    ? [...blocks.slice(0, -1), { kind: "reasoning", text: `${last.text}\n\n${text}` }]
+    : [...blocks, { kind: "reasoning", text }];
+}
+
 function isAgentName(value: string): value is Agent {
   return (AGENTS as readonly string[]).includes(value);
 }
@@ -480,9 +485,6 @@ export function useChatSocket(initialThreadId: string) {
   // agent field (it's a bare content delta), so the label for a streaming
   // reply comes from the request, not the response.
   const pendingAgentRef = useRef<Agent>("codex");
-  // Thinking can arrive before the reply it belongs to exists, so it is held
-  // until there is a message to attach it to.
-  const pendingReasoningRef = useRef<string>("");
   // Mirrors `models` for the onmessage handler, which needs the current value
   // synchronously rather than after a render.
   const modelsRef = useRef<Record<string, string>>({});
@@ -535,7 +537,6 @@ export function useChatSocket(initialThreadId: string) {
           messageCountRef.current = restored.length;
           agentMessageIndexRef.current = null;
           turnStartRef.current = null;
-          pendingReasoningRef.current = "";
           const lastAgent = turns.at(-1)?.agent;
           if (lastAgent && isAgentName(lastAgent)) pendingAgentRef.current = lastAgent;
           setMessages(restored);
@@ -615,7 +616,6 @@ export function useChatSocket(initialThreadId: string) {
           if (start !== null) {
             messageCountRef.current = start;
             agentMessageIndexRef.current = null;
-            pendingReasoningRef.current = "";
             planRef.current = null;
             setPlan(null);
             setMessages((prev) => prev.slice(0, start));
@@ -633,7 +633,6 @@ export function useChatSocket(initialThreadId: string) {
           const agent = isAgentName(event.agent ?? "") ? (event.agent as Agent) : pendingAgentRef.current;
           pendingAgentRef.current = agent;
           setStreaming(true);
-          pendingReasoningRef.current = "";
           planRef.current = null;
           setPlan(null);
           setPlanOutcome(null);
@@ -735,15 +734,7 @@ export function useChatSocket(initialThreadId: string) {
             else tools.push(tool);
             // And in order, beside what the worker said around them: the panel
             // reads like a transcript, which needs the interleaving.
-            const blocks = [...(existing?.blocks ?? [])];
-            const blockIndex = tool.tool_use_id
-              ? blocks.findIndex(
-                  (block) => block.kind === "tool"
-                    && block.tool.tool_use_id === tool.tool_use_id
-                )
-              : -1;
-            if (blockIndex >= 0) blocks[blockIndex] = { kind: "tool", tool };
-            else blocks.push({ kind: "tool", tool });
+            const blocks = appendTool(existing?.blocks ?? [], tool);
             const agent = event.agent ?? "codex";
             const task: SubagentTask = existing
               ? { ...existing, tools, blocks }
@@ -774,7 +765,6 @@ export function useChatSocket(initialThreadId: string) {
             agentMessageIndexRef.current = messageCountRef.current;
             messageCountRef.current += 1;
             const agent = pendingAgentRef.current;
-            const reasoning = pendingReasoningRef.current || undefined;
             setMessages((prev) => [
               ...prev,
               {
@@ -783,7 +773,6 @@ export function useChatSocket(initialThreadId: string) {
                 agent,
                 model: modelsRef.current[agent],
                 blocks: [{ kind: "tool", tool }],
-                reasoning,
               },
             ]);
             return;
@@ -802,7 +791,22 @@ export function useChatSocket(initialThreadId: string) {
         }
 
         if (event.type === "reasoning") {
-          if (!event.text) return;
+          if (!event.text.trim()) return;
+          if (event.task_id) {
+            const current = planRef.current;
+            if (current) {
+              planRef.current = {
+                ...current,
+                tasks: current.tasks.map((task) => task.id === event.task_id
+                  ? { ...task, blocks: appendReasoning(task.blocks ?? [], event.text) }
+                  : task),
+              };
+              setPlan(planRef.current);
+            }
+            return;
+          }
+          // The work card now shows the active thinking and its stopwatch.
+          setStatus((current) => current?.phase === "thinking" || current?.phase === "answering" ? null : current);
           if (agentMessageIndexRef.current === null) {
             agentMessageIndexRef.current = messageCountRef.current;
             messageCountRef.current += 1;
@@ -814,11 +818,7 @@ export function useChatSocket(initialThreadId: string) {
             setMessages((prev) => {
               if (!prev[index]) return prev;
               const next = [...prev];
-              const blocks = next[index].blocks ?? [];
-              const last = blocks[blocks.length - 1];
-              next[index] = { ...next[index], blocks: last?.kind === "reasoning"
-                ? [...blocks.slice(0, -1), { kind: "reasoning", text: `${last.text}\n\n${event.text}` }]
-                : [...blocks, { kind: "reasoning", text: event.text }] };
+              next[index] = { ...next[index], blocks: appendReasoning(next[index].blocks ?? [], event.text) };
               return next;
             });
           }
@@ -860,6 +860,9 @@ export function useChatSocket(initialThreadId: string) {
           const task = typeof event.task.started_at === "number"
             ? { ...event.task, startedAt: event.task.started_at * 1000 + serverOffsetRef.current }
             : event.task;
+          if (isWorkerBranch && task.startedAt != null && task.blocks?.some((block) =>
+            block.kind === "tool" || block.kind === "tool_run" || (block.kind === "reasoning" && block.text.trim())
+          )) setStatus((current) => current?.phase === "thinking" || current?.phase === "answering" ? null : current);
           const current = planRef.current ?? { mode: "delegate", note: "", tasks: [] };
           const exists = current.tasks.some((item) => item.id === task.id);
           planRef.current = {
@@ -924,7 +927,6 @@ export function useChatSocket(initialThreadId: string) {
                 agent,
                 model: modelsRef.current[agent],
                 blocks: [{ kind: "text", text: event.text }],
-                reasoning: pendingReasoningRef.current || undefined,
               },
             ]);
           } else {
@@ -1090,7 +1092,6 @@ export function useChatSocket(initialThreadId: string) {
           setPlan(null);
           setStatus(null);
           agentMessageIndexRef.current = null;
-          pendingReasoningRef.current = "";
           turnStartRef.current = null;
           setStreaming(false);
           // Server-side totals, not locally accumulated: they come from the

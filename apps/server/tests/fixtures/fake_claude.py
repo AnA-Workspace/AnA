@@ -32,12 +32,21 @@ def _build_events() -> list[dict]:
         ]
         if os.environ.get("FAKE_CLAUDE_PARTIAL") else []
     )
+    content = [{"type": "text", "text": text}]
+    if os.environ.get("FAKE_CLAUDE_THINKING"):
+        content.insert(0, {"type": "thinking", "thinking": "Check the result."})
+        if partial:
+            partial[:0] = [
+                {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                 "delta": {"type": "thinking_delta", "thinking": chunk}}}
+                for chunk in ("Check the ", "result.")
+            ] + [{"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}]
     return [
         {"type": "system", "subtype": "init", "session_id": SESSION_ID},
         *partial,
         {
             "type": "assistant",
-            "message": {"content": [{"type": "text", "text": text}]},
+            "message": {"content": content},
             "session_id": SESSION_ID,
         },
         {

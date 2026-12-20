@@ -36,7 +36,7 @@ def append_text(blocks: list[dict], text: str) -> None:
 
 
 def append_reasoning(blocks: list[dict], text: str) -> None:
-    if not text:
+    if not text.strip():
         return
     if blocks and blocks[-1]["kind"] == "reasoning":
         blocks[-1]["text"] += "\n\n" + text
