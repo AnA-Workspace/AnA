@@ -9,7 +9,12 @@ def test_lists_one_routed_worker_tool():
     assert tool["inputSchema"]["required"] == []
     assert "task_id" in tool["inputSchema"]["properties"]
     assert {"name", "branch", "tier"} <= tool["inputSchema"]["properties"].keys()
-    assert "same tier and model" in tool["description"]
+    assert "one configured step below" in tool["description"]
+    assert "lowest tier" in tool["description"]
+    tier = tool["inputSchema"]["properties"]["tier"]
+    assert tier["maxLength"] == 64
+    assert "exact configured name" in tier["description"]
+    assert "task complexity" in tier["description"]
 
 
 def test_rejects_missing_task_details_before_http_call():
@@ -49,10 +54,13 @@ def test_explicit_branch_fields_reach_gate(monkeypatch):
         return io.BytesIO(b'{"status":"done","output":"ok"}')
 
     monkeypatch.setattr(delegate.urllib.request, "urlopen", urlopen)
-    delegate._call({"title": "작업", "prompt": "Do it", "name": "Readable", "branch": "feat/readable-task", "tier": "High"})
+    task = {"title": "작업", "prompt": "Do it", "name": "Readable", "branch": "feat/readable-task"}
+    delegate._call({**task, "tier": "심층 검토"})
+    delegate._call(task)
     assert captured[0]["name"] == "Readable"
     assert captured[0]["branch"] == "feat/readable-task"
-    assert captured[0]["tier"] == "High"
+    assert captured[0]["tier"] == "심층 검토"
+    assert "tier" not in captured[1]
 
 
 import pytest

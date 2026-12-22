@@ -16,7 +16,7 @@ from packages.orchestrator.context import MAX_FILES as MAX_CONTEXT_FILES
 from packages.orchestrator.context import SharedContext
 from packages.orchestrator.context import parse as parse_context
 from packages.orchestrator.handoff import AGENTS
-from packages.orchestrator.routing import load_routing_table
+from packages.orchestrator.settings import delegation_tier_guidance
 
 DIRECT = "direct"
 EXECUTE = "execute"
@@ -77,9 +77,7 @@ If independent tasks clearly benefit from parallel work or isolation, delegate:
 
 Rules:
 - Do not set `agent`. ANA chooses each worker's CLI and model from the shared
-  routes, starting on the same tier and model as the lead. Pass the optional
-  task `tier` using an exact configured name when the user asks for a different tier.
-  Configured tiers from lowest to highest: %(routing_tiers)s.
+  routes. For each task: %(tier_guidance)s
 - `branch` is the git branch for the task: `<type>/<kebab-case>` with meaningful
   English words that describe the request, such as feat/config-ui-improve or
   fix/docs-bugs (types: feat, fix, docs, refactor, test, chore, hotfix, release;
@@ -180,9 +178,8 @@ Something the results revealed still has to be done:
 
 Rules:
 - Same task format as the original plan: no `agent`, Korean `title`, English `prompt`,
-  optional `scope`, `verify`, `skill` and `tier`, plus the required `branch`. The default worker route is
-  the same tier and model as the lead. Configured tiers from lowest to highest:
-  %(routing_tiers)s.
+  optional `scope`, `verify`, `skill` and `tier`, plus the required `branch`.
+  For each task: %(tier_guidance)s
   A plan-level `context` works here too
   and is worth setting when the results named files the next tasks all need.
 - Ids already used, which you may name in `needs` but must not reuse:
@@ -276,7 +273,7 @@ def max_concurrency() -> int:
 def build_planning_prompt(prompt: str, limit: Optional[int] = None) -> str:
     return PLAN_INSTRUCTIONS % {
         "max_tasks": limit or max_tasks(),
-        "routing_tiers": ", ".join(load_routing_table().tiers),
+        "tier_guidance": delegation_tier_guidance(),
         "max_context_files": MAX_CONTEXT_FILES,
         "prompt": prompt,
     }
@@ -313,7 +310,7 @@ def build_replan_prompt(
     )
     return REPLAN_INSTRUCTIONS % {
         "max_tasks": limit or max_tasks(),
-        "routing_tiers": ", ".join(load_routing_table().tiers),
+        "tier_guidance": delegation_tier_guidance(),
         "existing_ids": ", ".join(existing_ids) or "(none)",
         "prompt": prompt,
         "results": rendered or "(no results)",
@@ -550,7 +547,7 @@ def parse_plan(
                 if isinstance(raw.get("verify"), str)
                 else "",
                 skill=_parse_skill(raw.get("skill")),
-                tier=raw["tier"].strip()[:64] if isinstance(raw.get("tier"), str) else "",
+                tier=raw["tier"].strip() if isinstance(raw.get("tier"), str) else "",
                 branch=raw["branch"].strip() if isinstance(raw.get("branch"), str)
                 and not conventional_problem(raw["branch"].strip()) else "",
                 # Client-of-the-model data: an invented agent name would

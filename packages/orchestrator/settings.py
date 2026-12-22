@@ -8,6 +8,7 @@ The routing rules are YAML because they already were — the file the UI edits i
 the same one `packages/orchestrator/routing.py` loads, so what the editor shows
 is what the router runs.
 """
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -16,7 +17,7 @@ import yaml
 
 from packages.adapters.env_builder import default_mode_from_settings
 from packages.orchestrator.handoff import AGENTS, DEFAULT_AGENT
-from packages.orchestrator.routing import DEFAULT_RULES_PATH, DEFAULT_TIERS, ModelLadder
+from packages.orchestrator.routing import DEFAULT_RULES_PATH, DEFAULT_TIERS, ModelLadder, load_routing_table
 
 SYSTEM_PROMPT_FILENAME = "system_prompt.txt"
 ROUTING_FILENAME = "routing.yaml"
@@ -499,6 +500,17 @@ def _commit_rule() -> str:
     )
 
 
+def delegation_tier_guidance() -> str:
+    names = json.dumps(load_routing_table().tiers, ensure_ascii=False)
+    return (
+        f"Configured tiers from lowest to highest: {names}. "
+        "Honor the user's explicit tier choice. Otherwise, choose by task complexity: "
+        "use a lower tier for routine edits or a higher tier for complex reasoning. "
+        "Set `tier` to an exact configured name only. Omit `tier` for the default: "
+        "one configured step below the lead's actual tier, staying at the lowest tier if already there."
+    )
+
+
 def system_prompt_for(agent: str, role: str = "lead") -> Optional[str]:
     """The prompt as each CLI takes it.
 
@@ -510,6 +522,8 @@ def system_prompt_for(agent: str, role: str = "lead") -> Optional[str]:
     what the lead may do is a fact about this system, not a preference to be
     overridden by accident."""
     parts = [LEAD_INSTRUCTIONS if role == "lead" else WORKER_INSTRUCTIONS]
+    if role == "lead":
+        parts.append("For each delegate.run_task call: " + delegation_tier_guidance())
     commit_rule = _commit_rule()
     if commit_rule:
         parts.append(commit_rule)
