@@ -4,6 +4,9 @@ No websocket here: a runner is driven directly, which is the level the behavior
 lives at — a browser is one thing that happens to be attached.
 """
 import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -70,6 +73,94 @@ def _runner(graph, *, thread_id: str = "t1", adapters: dict | None = None) -> Tu
 
 TEXT = {"type": "text", "text": "hello"}
 RESULT = {"type": "result", "text": "", "total_cost_usd": 0.0, "total_tokens": 0}
+
+
+@pytest.mark.asyncio
+async def test_session_tier_for_offline_reports_and_restart(monkeypatch, tmp_path):
+    from apps.server.app import runners, websocket
+    from packages.orchestrator import workspaces
+    from packages.orchestrator.routing import ModelLadder, Rung
+
+    ladder = ModelLadder([Rung(agent="claude", tier="Quick")], {}, tiers=["Quick", "Deep"])
+    monkeypatch.setattr(runners, "load_routing_table", lambda: ladder)
+    monkeypatch.setattr(runners, "allowed_agents", lambda: {"claude"})
+    monkeypatch.setattr(websocket, "enabled_agents", lambda: ["claude"])
+    monkeypatch.setattr(websocket, "build_adapter", lambda *a, **kw: FakeAdapter())
+    monkeypatch.setattr(websocket, "build_transcript", lambda: None)
+    monkeypatch.setattr(websocket, "load_secrets", AsyncMock(return_value=[]))
+    monkeypatch.setenv("ANA_BACKGROUND_TURNS", "on")
+    branches = []
+    monkeypatch.setattr(workspaces, "list_branches", AsyncMock(return_value=branches))
+    rows = {}
+
+    async def execute(sql, params):
+        key = params[0]
+        if sql.startswith("SELECT state"):
+            return SimpleNamespace(fetchone=AsyncMock(return_value=(json.loads(rows[key]),) if key in rows else None))
+        assert sql.startswith("INSERT INTO project_orchestration")
+        rows[key] = params[1]
+
+    pool = MagicMock()
+    pool.connection.return_value.__aenter__.return_value.execute = execute
+    seen = asyncio.Queue()
+
+    class Graph(FakeGraph):
+        async def astream(self, state, config, stream_mode):
+            cfg = config["configurable"]
+            seen.put_nowait((cfg["thread_id"], cfg["tier"], state["prompt"]))
+            yield RESULT
+
+    registry = RunnerRegistry()
+    app = SimpleNamespace(state=SimpleNamespace(
+        pool=pool, runners=registry, graph=Graph([]), gate_registry=GateRegistry(),
+        tracer=None, usage_tracker=None, embedding_model=None, secret_cipher=None,
+    ))
+
+    async def connect(thread, *frames):
+        setup = websocket.ConversationSetup(thread, str(tmp_path), thread, {}, [])
+        monkeypatch.setattr(websocket, "prepare_conversation", AsyncMock(return_value=setup))
+        receive = AsyncMock(side_effect=[*map(json.dumps, frames), websocket.WebSocketDisconnect()])
+        await websocket.chat_ws(SimpleNamespace(app=app, headers={}, query_params={"workspace": thread},
+                                               accept=AsyncMock(), receive_text=receive, send_json=AsyncMock()))
+        return registry.get(thread)
+
+    async def check(thread, tier, text):
+        origin, requested, prompt = await asyncio.wait_for(seen.get(), 2)
+        assert (origin, requested) == (thread, tier)
+        assert text in prompt
+
+    try:
+        a = await connect("a", {"type": "routing_tier", "tier": "Deep"},
+                          {"type": "routing_tier", "tier": "Missing", "prompt": "ignore"},
+                          {"type": "routing_tier", "tier": []})
+        assert not a.busy and seen.empty() and json.loads(rows["a"])["lead_tier"] == "Deep"
+        b = await connect("b", {"prompt": "work", "tier": "Quick", "client_id": "goal"},
+                          {"prompt": "duplicate", "tier": "Deep", "client_id": "goal"})
+        await check("b", "Quick", "work")
+        a.gate_session.current_tier = "Quick"
+        await a.gate_session.project.emit_event("goal", "worker_question", {"tier": "Quick"})
+        await check("a", "Deep", "worker_question")
+        await b.gate_session.project.emit_event("goal", "worker_result", {"tier": "Deep"})
+        await check("b", "Quick", "worker_result")
+        await registry.drop("a")
+        # A completed worker whose event was saved before the server stopped.
+        await a.gate_session.project.emit_event("goal", "worker_result", {"status": "done"})
+        marker = tmp_path / ".ana" / "delegation-running.json"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text('{}')
+        branches.append(SimpleNamespace(id="old", name="old", branch="feat/old", path=str(tmp_path)))
+        a = await connect("a")
+        await check("a", "Deep", "worker_result")
+        await check("a", "Deep", "feat/old")
+        await connect("a", {"type": "routing_tier", "tier": "Quick"})
+        await a.gate_session.project.emit_event("goal", "worker_question", {})
+        await check("a", "Quick", "worker_question")
+        await connect("a", {"type": "routing_tier", "tier": "Deep"})
+        ladder.tiers = ("Quick",)
+        await a.gate_session.project.emit_event("goal", "worker_result", {})
+        await check("a", "", "worker_result")
+    finally:
+        await registry.close_all()
 
 
 @pytest.mark.asyncio
