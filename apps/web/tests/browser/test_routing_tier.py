@@ -15,6 +15,8 @@ with sync_playwright() as p:
     page = browser.new_page()
     errors = []
     sent = []
+    preferences = []
+    sockets = []
     configured = TIERS
     page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -33,9 +35,14 @@ with sync_playwright() as p:
 
     def chat_socket(socket):
         session = parse_qs(urlsplit(socket.url).query)["workspace"][0]
+        sockets.append(socket)
 
         def receive(message):
             frame = json.loads(message)
+            if frame.get("type") == "routing_tier":
+                preferences.append((session, frame))
+                page.evaluate("window.preferenceReceived = true")
+                return
             sent.append((session, frame["tier"]))
             socket.send(json.dumps({"type": "prompt_ack", "client_id": frame["client_id"], "accepted": True}))
 
@@ -68,30 +75,45 @@ with sync_playwright() as p:
         expect(editor).to_have_value("")
         assert sent[-1] == (session, tier), sent
 
+    def expect_preference(session, tier):
+        page.wait_for_function("window.preferenceReceived === true", timeout=5000)
+        page.evaluate("window.preferenceReceived = false")
+        assert preferences == [(session, {"type": "routing_tier", "tier": tier})], preferences
+        preferences.clear()
+
     page.goto(f"{BASE}/routing-a")
     select_tier("Medium", "Home", "Low")
+    expect_preference("routing-a", "Low")
     page.goto(f"{BASE}/routing-b")
     select_tier("Medium", "End", "High")
+    expect_preference("routing-b", "High")
+    sockets[-1].close()
+    expect_preference("routing-b", "High")
     assert not sent  # Both selections must persist without a send.
 
     page.goto(f"{BASE}/routing-a")
     expect(tier_button("Low")).to_be_visible()
+    expect_preference("routing-a", "Low")
     page.reload()
     expect(tier_button("Low")).to_be_visible()
+    expect_preference("routing-a", "Low")
     send("routing-a", "Low")
 
     configured = ["Medium", "High"]
-    page.evaluate("window.dispatchEvent(new Event('ana:composer-routing-changed'))")
+    sockets[-1].close()  # The new connection must revalidate before replaying Low.
     expect(tier_button("Medium")).to_be_visible()
     send("routing-a", "Medium")
     page.reload()
     expect(tier_button("Medium")).to_be_visible()
+    assert not preferences, preferences
 
     configured = TIERS
-    page.reload()
+    page.evaluate("window.dispatchEvent(new Event('ana:composer-routing-changed'))")
     expect(tier_button("Low")).to_be_visible()  # Fallback did not replace the saved tier.
+    expect_preference("routing-a", "Low")
     page.goto(f"{BASE}/routing-b")
     expect(tier_button("High")).to_be_visible()
+    expect_preference("routing-b", "High")
     send("routing-b", "High")
 
     page.add_init_script("""(() => {
@@ -105,6 +127,7 @@ with sync_playwright() as p:
     })();""")
     page.goto(f"{BASE}/routing-a")
     select_tier("Medium", "End", "High")
+    expect_preference("routing-a", "High")
     send("routing-a", "High")
 
     assert not errors, errors

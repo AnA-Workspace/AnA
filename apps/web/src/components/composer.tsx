@@ -58,13 +58,14 @@ function isAgentChoice(agent: string | undefined): agent is AgentChoice {
 }
 
 export function Composer({
-  ref, sessionId, preferredAgent, connectionVersion, onSubmit,
+  ref, sessionId, preferredAgent, connectionVersion, onRoutingTier, onSubmit,
   onCancel, streaming, connected, placeholder, context,
 }: {
   ref?: Ref<ComposerHandle>;
   sessionId: string;
   preferredAgent: AgentChoice;
   connectionVersion: number;
+  onRoutingTier: (tier: string) => void;
   onSubmit: (text: string, agent: AgentChoice, tier: string) => Promise<boolean>;
   onCancel: () => void;
   streaming: boolean;
@@ -81,7 +82,7 @@ export function Composer({
     try { return localStorage.getItem(tierStorageKey); }
     catch { return null; }
   });
-  const [routing, setRouting] = useState<ComposerRouting>();
+  const [routing, setRouting] = useState<ComposerRouting & { version: number }>();
   const [sendState, setSendState] = useState<"idle" | "sending" | "sent" | "failed">("idle");
   const [pickingFile, setPickingFile] = useState(false);
   const [voiceError, setVoiceError] = useState(false);
@@ -98,7 +99,7 @@ export function Composer({
     const load = () => {
       const id = ++request;
       void fetchComposerRouting().then((data) => {
-        if (active && id === request) setRouting(data);
+        if (active && id === request) setRouting({ ...data, version: connectionVersion });
       }).catch(() => {});
     };
     load();
@@ -150,6 +151,13 @@ export function Composer({
   const configured = tiers.filter((tier) => routes.some((route) => route.tier === tier));
   const offeredTiers = configured.length ? tiers.slice(tiers.indexOf(configured[0])) : [];
   const defaultTier = configured.includes("Medium") ? "Medium" : configured[0];
+  // Keep the picker visible during reconnect, but wait for fresh offers before replaying a choice.
+  const explicitTier = routing?.version === connectionVersion && savedTier && offeredTiers.includes(savedTier)
+    ? savedTier : null;
+  useEffect(() => {
+    if (connected && explicitTier) onRoutingTier(explicitTier);
+  }, [connected, explicitTier, onRoutingTier]);
+
   const rememberTier = (tier: string) => {
     setSavedTier(tier);
     try { localStorage.setItem(tierStorageKey, tier); }
