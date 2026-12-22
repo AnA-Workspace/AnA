@@ -434,7 +434,7 @@ async def test_persistent_branch_keeps_history_on_cancellation(tmp_path, monkeyp
     assert frames[-1]["task"]["status"] == "error"
 
 
-async def test_delegation_starts_at_lead_route_and_shows_korean_title(tmp_path, monkeypatch):
+async def test_delegation_steps_down_from_lead_and_shows_korean_title(tmp_path, monkeypatch):
     rules = tmp_path / "routing.yaml"
     rules.write_text("lead:\n  - agent: claude\n    tier: High\n"
                      "  - agent: codex\n    model: gpt-6-sol\n    tier: Medium\n")
@@ -458,22 +458,23 @@ async def test_delegation_starts_at_lead_route_and_shows_korean_title(tmp_path, 
         "저장소 조회", "List my repositories", worker_factory=factory,
         workspace_dir=str(tmp_path), usage_tracker=FakeUsage(),
         native_agents=tasks, send=send, parent_tier="High",
+        parent_agent="claude", parent_model="opus",
     )
 
-    assert seen == [("claude", None, str(tmp_path))]
-    assert result == {"status": "done", "output": "목록을 확인했습니다.", "agent": "claude",
+    assert seen == [("codex", "gpt-6-sol", str(tmp_path))]
+    assert result == {"status": "done", "output": "목록을 확인했습니다.", "agent": "codex",
                       "execution": {"status": "done"}}
     assert [frame["task"]["status"] for frame in frames] == ["running", "running", "done"]
     assert frames[-1]["task"]["title"] == "저장소 조회"
-    assert next(iter(tasks.values()))["model"] is None
-    assert frames[-1]["task"]["tier"] == "High"
+    assert next(iter(tasks.values()))["model"] == "gpt-6-sol"
+    assert frames[-1]["task"]["tier"] == "Medium"
     override = await run_routed_task(
         "별도 단계 조회", "List repositories", worker_factory=factory,
         workspace_dir=str(tmp_path), usage_tracker=FakeUsage(),
-        native_agents=tasks, send=send, parent_tier="High", tier="Medium",
+        native_agents=tasks, send=send, parent_tier="Medium", tier="High",
     )
-    assert override["agent"] == "codex"
-    assert frames[-1]["task"]["tier"] == "Medium"
+    assert override["agent"] == "claude"
+    assert frames[-1]["task"]["tier"] == "High"
     assert any(part.startswith("ANA_GATE_AGENT_ID=routed:")
                for part in built[0].command_prefix)
 
