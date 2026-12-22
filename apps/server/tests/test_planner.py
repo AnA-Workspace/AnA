@@ -144,6 +144,34 @@ def test_planning_prompt_states_the_cap_and_the_request():
     assert '{"mode": "direct"}' in prompt
 
 
+def test_lead_and_both_planning_rounds_explain_configured_tiers(tmp_path, monkeypatch):
+    from packages.orchestrator.settings import system_prompt_for
+
+    rules = tmp_path / "routing.yaml"
+    rules.write_text('tiers: ["빠름, 저비용", "기본", "심층 검토"]\nlead: [{agent: codex, tier: 기본}]\n')
+    monkeypatch.setenv("ANA_ROUTING_RULES", str(rules))
+    for prompt in (system_prompt_for("codex"), build_planning_prompt("요청"),
+                   build_replan_prompt("요청", [], [])):
+        assert '["빠름, 저비용", "기본", "심층 검토"]' in prompt
+        assert "user's explicit tier choice" in prompt
+        assert "task complexity" in prompt
+        assert "Omit `tier`" in prompt
+        assert "one configured step below" in prompt and "lowest tier" in prompt
+    assert "심층 검토" not in system_prompt_for("codex", "worker")
+
+
+def test_plan_preserves_each_tier_for_exact_routing_validation():
+    import json
+
+    invalid = "x" * 65
+    plan = parse_plan(json.dumps({"mode": "delegate", "tasks": [
+        {"prompt": "Review", "tier": "심층 검토"},
+        {"prompt": "Implement"},
+        {"prompt": "Check", "tier": invalid},
+    ]}))
+    assert [task.tier for task in plan.tasks] == ["심층 검토", "", invalid]
+
+
 def test_synthesis_prompt_includes_failures():
     prompt = build_synthesis_prompt(
         "원래 요청",
