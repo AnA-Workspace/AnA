@@ -811,31 +811,42 @@ def test_settings_endpoint_rejects_switching_off_every_agent(client, tmp_path, m
 
 
 
-def test_delegation_starts_at_the_leads_tier_and_preserves_the_requested_override():
+def test_delegation_steps_down_once_and_preserves_the_requested_override():
     from packages.orchestrator.routing import ModelLadder, Rung
 
     low = Rung(agent="codex", tier="Low")
     high = Rung(agent="claude", tier="High")
     table = ModelLadder([low, high], {"default": [Rung(agent="kimi", tier="Low")]}, ["Low", "High"])
 
-    assert table.delegation_routes(parent_tier="High", override="", usage=None) == ("High", [high, low])
+    assert table.delegation_routes(parent_tier="High", override="", usage=None) == ("Low", [low])
     assert table.delegation_routes(parent_tier="Low", override="", usage=None) == ("Low", [low])
     assert table.delegation_routes(parent_tier="Low", override="High", usage=None) == ("High", [high, low])
     with pytest.raises(ValueError, match="Unknown"):
         table.delegation_routes(parent_tier="Low", override="Unknown", usage=None)
 
 
-def test_delegation_prefers_the_leads_exact_agent_and_model():
+def test_delegation_uses_configured_order_and_never_injects_the_parent():
     from packages.orchestrator.routing import ModelLadder, Rung
 
-    codex = Rung(agent="codex", model="gpt-high", tier="High")
-    claude = Rung(agent="claude", model="opus", tier="High")
-    table = ModelLadder([codex, claude], {}, ["Low", "High"])
+    high = Rung(agent="claude", model="opus", tier="Deep")
+    mid = Rung(agent="claude", model="sonnet", tier="Normal", window="day", limit=0.5)
+    low = Rung(agent="codex", model="quick", tier="Quick")
+    table = ModelLadder([high, low, mid], {}, ["Quick", "Normal", "Deep"])
+    parent = dict(parent_tier="Deep", parent_agent="claude", parent_model="opus")
+    assert table.delegation_routes(**parent, override="", usage=None) == ("Normal", [mid, low])
+    spent = {"claude": {"windows": [{"key": "day", "utilization": 0.5}]}}
+    assert table.delegation_routes(**parent, override="", usage=spent) == ("Normal", [low])
+    assert table.delegation_routes(**parent, override="Quick", usage=None) == ("Quick", [low])
+    assert ModelLadder([high], {}, table.tiers).delegation_routes(
+        **parent, override="", usage=None,
+    ) == ("Normal", [])
 
-    tier, routes = table.delegation_routes(
-        parent_tier="High", override="", usage=None,
-        parent_agent="claude", parent_model="opus", parent_effort="high",
-    )
 
-    assert tier == "High"
-    assert routes == [claude, codex]
+def test_untiered_auto_keeps_parent_and_legacy_rules_remain_unlabelled():
+    from packages.orchestrator.routing import ModelLadder, Rung
+
+    legacy = Rung(agent="codex", model="legacy")
+    table = ModelLadder([legacy], {})
+    parent = dict(parent_agent="claude", parent_model="opus", override="", usage=None)
+    assert table.delegation_routes(parent_tier="", **parent) == ("", [Rung("claude", "opus"), legacy])
+    assert table.delegation_routes(parent_tier="High", **parent) == ("Medium", [legacy])
