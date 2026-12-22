@@ -20,7 +20,7 @@
 # Editing this file takes effect on the next turn — no restart.
 
 # Lowest to highest. Each tier is shared by the lead and delegated agents.
-# Delegation defaults to the same tier and model as its lead; lower tiers are the fallback.
+# Delegation starts one tier below the lead, staying at the lowest tier if already there.
 # Basic auto routing still reads the rules in their listed order.
 tiers: [Low, Medium, High, Extra, Max]
 

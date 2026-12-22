@@ -3,12 +3,15 @@ import asyncio
 
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from apps.server.app.gate import router as gate_router
 from apps.server.app.main import app
 from packages.governance.audit import recent_events, run_audit_migrations
 from packages.governance.session import GateRegistry
 from packages.governance.subagent_scope import Scope
+from packages.orchestrator.routing import ModelLadder, Rung
 
 
 @pytest_asyncio.fixture
@@ -245,6 +248,36 @@ def test_delegate_endpoint_forwards_explicit_branch_names(client):
     )
     assert response.status_code == 200
     assert called == [("작업", "Do it", "", "Readable", "feat/readable-task", "High")]
+
+
+def test_delegate_endpoint_validates_the_full_tier_name():
+    tier = "x" * 64
+    ladder = ModelLadder(lead=[Rung(agent="codex", tier=tier)], workers={}, tiers=[tier])
+    gate_app = FastAPI()
+    gate_app.include_router(gate_router)
+    gate_app.state.gate_registry = GateRegistry()
+
+    async def delegate(title, prompt, task_id, name="", branch="", tier=""):
+        try:
+            selected, _ = ladder.delegation_routes(parent_tier="", override=tier, usage=None)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        return {"status": "done", "tier": selected}
+
+    with TestClient(gate_app) as gate_client:
+        session = _register(gate_client, "worker-tier", [])
+        session.delegate_worker = delegate
+        headers = {"x-ana-gate-token": session.token}
+        body = {"title": "작업", "prompt": "Do it"}
+
+        default = gate_client.post("/gate/delegate", headers=headers, json=body)
+        valid = gate_client.post("/gate/delegate", headers=headers, json={**body, "tier": tier})
+        invalid = gate_client.post("/gate/delegate", headers=headers, json={**body, "tier": tier + "y"})
+
+    assert default.json() == {"status": "done", "tier": ""}
+    assert valid.json() == {"status": "done", "tier": tier}
+    assert invalid.json()["status"] == "error"
+    assert tier + "y" in invalid.json()["error"]
 
 
 def test_lead_can_call_delegate_mcp_but_worker_cannot(client):

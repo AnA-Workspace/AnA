@@ -3,7 +3,7 @@ import asyncio
 from pathlib import Path
 from typing import AsyncIterator, Optional
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -166,8 +166,44 @@ async def test_plan_mode_fans_out_and_synthesizes(db_pool):
     # The lead's second call is the synthesis, and it carries both results.
     synthesis_prompt = lead.prompts[2]
     assert "codex 결과" in synthesis_prompt
-    assert "claude 결과" in synthesis_prompt
+    assert "kimi 결과" in synthesis_prompt
     assert values["response_text"] == "최종 종합 답변"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["", "Deep"])
+async def test_worker_steps_down_from_actual_planner_after_failover(tmp_path, monkeypatch, tier):
+    from apps.server.app import graph
+
+    rules = tmp_path / "routing.yaml"
+    rules.write_text("tiers: [Quick, Normal, Deep]\nlead:\n"
+                     "  - {agent: claude, tier: Deep, model: big}\n"
+                     "  - {agent: codex, tier: Normal, model: middle}\n"
+                     "  - {agent: kimi, tier: Quick, model: small}\n")
+    monkeypatch.setenv("ANA_ROUTING_RULES", str(rules))
+    monkeypatch.setattr(graph, "load_conversation_context", AsyncMock(return_value=graph.ConversationContext()))
+    monkeypatch.setattr(graph, "search_similar_turns", AsyncMock(return_value=[]))
+    monkeypatch.setattr(graph, "store_turn", AsyncMock(return_value=1))
+    lead = ScriptedAdapter([
+        '{"mode":"delegate","tasks":[{"title":"검토","prompt":"review"},'
+        '{"title":"수정","prompt":"edit","tier":"Normal"}]}', DONE_JSON, "완료",
+    ])
+    workers = []
+
+    def worker_factory(agent, model, effort, scope, cwd):
+        workers.append((agent, model))
+        return ScriptedAdapter(["ok"])
+
+    gate = SimpleNamespace(activity=None)
+    config = _config(None, lead, worker_factory, "ma-actual-tier")
+    config["configurable"].update(
+        tier=tier, gate_session=gate,
+        adapter_factory=lambda agent, *_: lead if agent == "codex" else LimitedWorker(),
+    )
+    _, values = await _run(build_graph(InMemorySaver()), config)
+    assert sorted(workers) == [("codex", "middle"), ("kimi", "small")]
+    assert (gate.current_agent, gate.current_tier) == ("codex", "Normal")
+    assert values["response_text"] == "완료"
 
 
 @pytest.mark.asyncio
@@ -433,7 +469,7 @@ async def test_subagent_frames_track_each_task(db_pool):
     assert all(f["task"]["output"] == "" for f in subagent_frames if f["task"]["status"] == "running")
     assert {f["task"]["id"]: f["task"]["output"] for f in subagent_frames if f["task"]["status"] == "done"} == {
         "t1": "codex 결과",
-        "t2": "claude 결과",
+        "t2": "kimi 결과",
     }
 
 

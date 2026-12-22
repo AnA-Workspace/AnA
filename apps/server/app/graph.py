@@ -1051,6 +1051,15 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
     if not tier_chain and agent == configurable.get("preferred_agent"):
         lead_model = configurable.get("preferred_model") or lead_model
     lead_effort = route.effort
+
+    def actual_tier(lead_agent, model, effort):
+        # Auto failover uses settings_for() without a tier on the breaker rung.
+        if (lead_agent, model, effort) == (route.agent, route.model, route.effort):
+            return route.tier
+        return next((rung.tier for rung in table.lead
+                     if (rung.agent, rung.model, rung.effort) == (lead_agent, model, effort)),
+                    route.tier if lead_agent == route.agent else "")
+
     if not route.explicit:
         writer(
             {
@@ -1217,17 +1226,9 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                                        if need in finished and finished[need].status != "done"]
                 if failed_dependencies:
                     raise RuntimeError("선행 작업 실패: " + ", ".join(failed_dependencies))
-                # Resolve the route against the actual lead that produced this
-                # round: a worker uses the same agent, model and tier unless its
-                # task names another tier. Each worker still gets an isolated
-                # worktree and gate scope.
+                # Replanning may have switched the lead since the last round.
                 lead_rung = next((rung for rung in tier_chain if rung.label == planning_rung), None)
-                lead_tier = (
-                    lead_rung.tier if lead_rung is not None else next((
-                        rung.tier for rung in tier_chain
-                        if rung.agent == agent and rung.model == lead_model
-                    ), route.tier)
-                )
+                lead_tier = lead_rung.tier if lead_rung else actual_tier(agent, lead_model, lead_effort)
                 worker_tier, candidates = table.delegation_routes(
                     parent_tier=lead_tier, override=task.tier, preference=task.agent,
                     usage=usage_tracker.snapshot() if usage_tracker is not None else usage_snapshot,
@@ -1688,7 +1689,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                 gate_session.current_agent = rung.agent
                 gate_session.current_model = rung_model
                 gate_session.current_effort = rung_effort
-                gate_session.current_tier = rung.tier or (route.tier if rung.agent == route.agent else "")
+                gate_session.current_tier = rung.tier or actual_tier(rung.agent, rung_model, rung_effort)
             while True:
                 # Also read in finally if this attempt is cancelled mid-stream.
                 outcome = _TurnOutcome(session_id=attempt_session_id)
