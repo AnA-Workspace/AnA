@@ -29,6 +29,7 @@ from collections import deque
 from typing import Awaitable, Callable, Optional
 
 from packages.governance.session import GateRegistry, GateSession
+from packages.orchestrator.routing import allowed_agents, load_routing_table
 from packages.orchestrator.timeline import TurnTimeline, TurnTiming
 from apps.server.app.graph import CLI_INSTRUCTIONS_VERSION
 
@@ -42,6 +43,18 @@ MAX_BUFFERED_FRAMES = 800
 # A frame of these types ends a turn. Its frames leave the replay buffer;
 # prompts for turns still queued stay until they have a recorded result.
 TURN_END_FRAMES = {"result", "error", "cancelled"}
+
+
+def _offered_tier(tier: str) -> str:
+    """Match Composer: any tier with an enabled lead route at or below it."""
+    if not tier:
+        return ""
+    table = load_routing_table()
+    if tier not in table.tiers:
+        return ""
+    levels = table.tiers[:table.tiers.index(tier) + 1]
+    enabled = allowed_agents()
+    return tier if any(r.tier in levels and r.agent in enabled for r in table.lead) else ""
 
 
 def _buffer_frame(buffer: list[dict], frame: dict) -> None:
@@ -255,6 +268,15 @@ class TurnRunner:
 
     # --- turns ------------------------------------------------------------
 
+    async def remember_tier(self, tier: str) -> None:
+        project = self.gate_session.project
+        if project is None or not _offered_tier(tier):
+            return
+        await project.load()
+        if project.state.get("lead_tier") != tier:
+            project.state["lead_tier"] = tier
+            await project.save()
+
     async def submit(self, prompt: str, agent: str, plan_mode: bool, client_id: str = "", *,
                      internal: bool = False, tier: str = "") -> bool:
         """Queues a turn. Queued rather than run inline, so concurrent messages
@@ -266,6 +288,14 @@ class TurnRunner:
                 self._accepted_ids.discard(self._accepted_order[0])
             self._accepted_order.append(client_id)
             self._accepted_ids.add(client_id)
+        if not internal and tier:
+            try:
+                await self.remember_tier(tier)
+            except BaseException:
+                if client_id in self._accepted_ids:
+                    self._accepted_ids.remove(client_id)
+                    self._accepted_order.remove(client_id)
+                raise
         # The queue records submission time; the prompt frame records when
         # the work actually starts.
         self._idle_since = None
@@ -331,10 +361,14 @@ class TurnRunner:
         if self.before_turn is not None:
             await self.before_turn()
         if getattr(self.gate_session, "project", None) is not None:
-            context = await self.gate_session.project.prepare_turn(
-                prompt, self.client_id, bool(self.config["configurable"].get("internal_turn"))
-            )
-            self.config["configurable"]["project_context"] = context
+            project = self.gate_session.project
+            config = self.config["configurable"]
+            internal = bool(config.get("internal_turn"))
+            config["project_context"] = await project.prepare_turn(prompt, self.client_id, internal)
+            if internal:
+                # Reports can wait behind other turns or come from restart recovery.
+                # Resolve the requested tier now; the graph still applies live quotas.
+                config["tier"] = _offered_tier(project.state.get("lead_tier", ""))
             # Project work runs through detached workers so the lead stays responsive.
             plan_mode = False
         timeline = TurnTimeline()
