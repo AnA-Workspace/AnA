@@ -409,6 +409,7 @@ export function useChatSocket(initialThreadId: string) {
   // A queued reply may never reach the server if the connection drops. Cards
   // use this to allow a retry on the next socket without losing form input.
   const [connectionVersion, setConnectionVersion] = useState(0);
+  const openVersion = useRef(0);
   const [streaming, setStreaming] = useState(false);
   const [queued, setQueued] = useState<{ client_id: string; text: string; agent: string; started_at: number }[]>([]);
   const [usage, setUsage] = useState<UsageTotals>({ totalCostUsd: 0, totalTokens: 0 });
@@ -567,8 +568,9 @@ export function useChatSocket(initialThreadId: string) {
       let isWorkerBranch = false;
 
       socket.onopen = () => {
+        if (disposed || socket !== socketRef.current) return;
         retryDelayMs = 1000;
-        setConnectionVersion((version) => version + 1);
+        setConnectionVersion(++openVersion.current);
         setConnected(true);
       };
       socket.onclose = () => {
@@ -1117,6 +1119,13 @@ export function useChatSocket(initialThreadId: string) {
     };
   }, [initialThreadId]);
 
+  const sendRoutingTier = useCallback((tier: string) => {
+    const socket = socketRef.current;
+    // A previous render may still have routing data for the socket that closed.
+    if (openVersion.current !== connectionVersion || socket?.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "routing_tier", tier }));
+  }, [connectionVersion]);
+
   const sendMessage = useCallback(
     (text: string, agent: Agent | "auto", tier = ""): Promise<boolean> => {
       const socket = socketRef.current;
@@ -1243,6 +1252,7 @@ export function useChatSocket(initialThreadId: string) {
     planOutcome,
     models,
     route,
+    sendRoutingTier,
     sendMessage,
     cancel,
     prioritize,

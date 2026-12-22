@@ -203,6 +203,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
     planOutcome,
     models,
     route,
+    sendRoutingTier,
     sendMessage,
     cancel,
     prioritize,
@@ -703,6 +704,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
           preferredAgent={preferredAgent}
           context={conversationContext}
           connectionVersion={connectionVersion}
+          onRoutingTier={sendRoutingTier}
           onSubmit={sendMessage}
           onCancel={cancel}
           streaming={streaming}
