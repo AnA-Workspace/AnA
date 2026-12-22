@@ -171,7 +171,7 @@ async def gate_delegate(
         raise HTTPException(status_code=409, detail="no worker runner for this session")
     if not body.task_id and (not body.title.strip() or not body.prompt.strip()):
         raise HTTPException(status_code=422, detail="title and prompt are required")
-    tier = body.tier.strip()[:64]
+    tier = body.tier.strip()
     if body.goal_id or body.needs or body.priority or body.workspace_id:
         return await session.delegate_worker(
             body.title.strip()[:120], body.prompt.strip(), body.task_id.strip(),

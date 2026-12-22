@@ -11,7 +11,7 @@ TOOL = {
     "name": TOOL_NAME,
     "description": (
         "Run one delegated task using the shared routing table. The default "
-        "is the same tier and model as the lead. Use the optional tier to override it. "
+        "starts one configured step below the lead's actual tier, staying at the lowest tier if already there. "
         "Start with a short Korean title "
         "and a self-contained English prompt. The call returns a task_id "
         "immediately. Continue serving the user; ANA will send the completion "
@@ -25,7 +25,10 @@ TOOL = {
             "name": {"type": "string", "description": "Optional human-readable name for the persistent task branch; defaults to title"},
             "branch": {"type": "string", "description": "Required for a new task (not when resuming with workspace_id or task_id). The exact Git branch name you choose from the request, in type/kebab-case with meaningful English words, e.g. feat/config-ui-improve or fix/docs-bugs (types: feat, fix, docs, refactor, test, chore, hotfix, release; lowercase a-z0-9 and hyphens, one slash, at most 60 chars). An invalid name is rejected before any work starts, and an existing name is rejected"},
             "verify": {"type": "string", "description": "Executable acceptance check, run by ANA before completion"},
-            "tier": {"type": "string", "description": "Optional exact configured routing tier name for this task"},
+            "tier": {
+                "type": "string", "maxLength": 64,
+                "description": "Use an exact configured name from the lead instructions. Honor the user's choice; otherwise choose by task complexity or omit for the default.",
+            },
             "task_id": {"type": "string", "description": "ID returned while running; resumes waiting for that same task"},
         },
         "required": [],

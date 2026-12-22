@@ -702,6 +702,11 @@ def _parse_client_frame(data: str) -> ClientFrame:
         return ClientFrame(kind="prompt", prompt=data)
     if payload.get("type") == "cancel":
         return ClientFrame(kind="cancel")
+    tier = payload.get("tier")
+    if not isinstance(tier, str) or len(tier) > 64:
+        tier = ""
+    if payload.get("type") == "routing_tier":
+        return ClientFrame(kind="routing_tier", tier=tier)
     if payload.get("type") == "prioritize":
         return ClientFrame(kind="prioritize", client_id=str(payload.get("client_id") or "")[:128])
     if payload.get("type") == "approval":
@@ -728,7 +733,7 @@ def _parse_client_frame(data: str) -> ClientFrame:
         # "auto" (or anything unknown) hands the choice to the routing rules;
         # a concrete agent from the client still wins.
         agent=payload.get("agent") if payload.get("agent") in AGENTS else AUTO,
-        tier=payload["tier"].strip()[:64] if isinstance(payload.get("tier"), str) else "",
+        tier=tier.strip(),
         # Still parsed so an older client's frame is not rejected, but the
         # value no longer decides anything: the lead judges every turn.
         plan_mode=planning_enabled(),
@@ -1037,6 +1042,9 @@ async def chat_ws(websocket: WebSocket) -> None:
                 break
             data = await receive_task
             frame = _parse_client_frame(data)
+            if frame.kind == "routing_tier":
+                await runner.remember_tier(frame.tier)
+                continue
             if frame.kind == "approval":
                 # Answers a pending gate request; the gate endpoint is what is
                 # actually waiting on this, not the turn loop.

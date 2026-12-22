@@ -183,48 +183,33 @@ class ModelLadder:
         preference: str = AUTO, parent_agent: str = "",
         parent_model: Optional[str] = None, parent_effort: Optional[str] = None,
     ) -> tuple[str, list[Rung]]:
-        """Use the shared ladder, starting on the same tier as the lead.
-
-        When the caller names the lead's concrete route, that exact agent,
-        model and effort comes first so a delegated worker is the same model
-        as the lead. Lower tiers remain the fallback once its window is spent.
-        """
+        """Start one configured tier below the lead unless the task names a tier."""
         if override and override not in self.tiers:
             raise ValueError(f"「{override}」 단계가 라우팅 설정에 없습니다.")
         tier = override
         if not tier and parent_tier in self.tiers:
-            tier = parent_tier
+            tier = self.tiers[max(0, self.tiers.index(parent_tier) - 1)]
         allowed = allowed_agents()
-        parent = None
-        if not override and parent_agent and parent_agent in allowed:
-            configured = next((
-                rung for rung in self.lead
-                if rung.agent == parent_agent and rung.model == parent_model
-                and (not rung.tier or not tier or rung.tier == tier)
-            ), None)
-            if configured is not None:
-                if (configured.window is None or configured.limit is None
-                        or _window_utilization(usage, configured.agent, configured.window) < configured.limit):
-                    parent = configured
-            else:
-                parent = Rung(agent=parent_agent, model=parent_model,
-                              effort=parent_effort, tier=tier)
         rows = [rung for rung in self.lead if rung.agent in allowed]
         if tier:
             levels = self.tiers[:self.tiers.index(tier) + 1]
             candidates = self.tier_candidates(tier, LEAD, preference, usage)
-            if parent is not None:
-                candidates = [parent, *(rung for rung in candidates if rung != parent)]
             if candidates or override or any(rung.tier in levels for rung in self.lead):
                 return tier, candidates
-            # An older configuration may have no named rules at this level.
-            # Its unassigned rules are still available through shared auto routing.
+            # Older configurations may only have unassigned rules here.
             rows = [rung for rung in rows if not rung.tier]
+        elif parent_agent and parent_agent in allowed:
+            # Only untiered Auto routing can inherit the concrete lead route.
+            configured = next((
+                rung for rung in self.lead
+                if rung.agent == parent_agent and rung.model == parent_model
+            ), None)
+            parent = configured or Rung(agent=parent_agent, model=parent_model, effort=parent_effort)
+            if rows and (parent.window is None or parent.limit is None
+                         or _window_utilization(usage, parent.agent, parent.window) < parent.limit):
+                return tier, [parent, *(rung for rung in rows if rung != parent)]
         if not rows:
             return tier, []
-        if parent is not None:
-            rows = [parent, *(rung for rung in rows if rung != parent)]
-            return tier, rows
         preferred = next((index for index, rung in enumerate(rows) if rung.agent == preference), None)
         if preferred is not None and not tier:
             return tier, rows[preferred:]
