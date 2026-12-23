@@ -2,7 +2,6 @@
 import asyncio
 import contextlib
 import fcntl
-import hmac
 import os
 import pty
 import signal
@@ -17,14 +16,6 @@ from apps.server.app.workspace_dev_store import record_activity
 BUFFER_LIMIT = 65536
 PROCESS_LIMIT = 32
 PREVIEW_PORTS = range(8300, 8320)
-
-
-def check_key(given: str) -> None:
-    expected = os.environ.get("ANA_WORKSPACE_TERMINAL_TOKEN", "")
-    if not expected:
-        raise HTTPException(503, "터미널과 명령 실행에 ANA_WORKSPACE_TERMINAL_TOKEN 설정이 필요합니다.")
-    if not hmac.compare_digest(given.encode(), expected.encode()):
-        raise HTTPException(403, "작업 공간 실행 키를 확인하세요.")
 
 
 def process_env(port: int | None = None) -> dict[str, str]:
