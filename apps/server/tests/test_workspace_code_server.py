@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import sys
 from types import SimpleNamespace
@@ -95,7 +96,7 @@ def capture(workspace):
     return json.loads((Path(workspace.path) / "capture.json").read_text())
 
 
-async def test_lazy_launch_shared_environment_isolated_data_and_reuse(runtime, workspace):
+async def test_lazy_launch_shared_environment_isolated_editor_state_and_reuse(runtime, workspace):
     manager = runtime.manager
     first, second = workspace("first"), workspace("second")
     assert manager.items == {} and manager.monitor is None
@@ -119,7 +120,8 @@ async def test_lazy_launch_shared_environment_isolated_data_and_reuse(runtime, w
         assert not any(key.startswith("ANA_") for key in record["env"])
         assert entry.password not in repr(entry)
     args_a, args_b = one["args"], two["args"]
-    assert args_a[args_a.index("--extensions-dir") + 1] == args_b[args_b.index("--extensions-dir") + 1] == str(manager.root / "extensions")
+    assert args_a[args_a.index("--extensions-dir") + 1] == str(manager.root / "workspaces/first/extensions")
+    assert args_b[args_b.index("--extensions-dir") + 1] == str(manager.root / "workspaces/second/extensions")
     assert args_a[args_a.index("--user-data-dir") + 1] == str(manager.root / "workspaces/first/user-data")
     assert args_b[args_b.index("--user-data-dir") + 1] == str(manager.root / "workspaces/second/user-data")
 
@@ -137,6 +139,108 @@ async def test_seed_settings_once_without_overwriting_user_edits(runtime, worksp
     await manager.ensure(workspace("second"))
     assert json.loads(settings.read_text()) == {"editor.fontSize": 18}
     assert json.loads((manager.root / "workspaces/second/user-data/User/settings.json").read_text()) == {"editor.fontSize": 20}
+
+
+async def test_legacy_extensions_are_independent_and_restart_preserves_edits(runtime, workspace):
+    manager = runtime.manager
+    legacy = manager.root / "extensions"
+    extension = legacy / "fixture.theme-1.0.0"
+    extension.mkdir(parents=True)
+    (extension / "package.json").write_text('{"name": "theme"}')
+    (extension / "linked.json").symlink_to(extension / "package.json")
+    (legacy / "linked-extension").symlink_to(extension, target_is_directory=True)
+    outside = Path(workspace("external-source").path)
+    (outside / "package.json").write_text('{"name": "external"}')
+    (legacy / "external-link").symlink_to(outside, target_is_directory=True)
+    manifest = [{"identifier": {"id": "fixture.theme"}, "version": "1.0.0",
+                 "location": {"scheme": "file", "path": str(extension), "fsPath": str(extension),
+                              "external": extension.as_uri()},
+                 "metadata": {"isPinned": True}},
+                {"identifier": {"id": "fixture.linked"}, "version": "1.0.0", "relativeLocation": "external-link",
+                 "location": {"scheme": "file", "path": str(outside)}}]
+    (legacy / "extensions.json").write_text(json.dumps(manifest))
+    first, second = workspace("first"), workspace("second")
+    # Simulate an existing workspace, including its named profile and settings.
+    user = manager.root / "workspaces/first/user-data/User"
+    profile = user / "profiles/custom"
+    profile.mkdir(parents=True)
+    settings = '{"workbench.colorTheme": "Default Light Modern", "editor.fontSize": 19}'
+    (user / "settings.json").write_text(settings)
+    (profile / "settings.json").write_text(settings)
+    (profile / "extensions.json").write_text(json.dumps(manifest))
+    await manager.ensure(first)
+    await manager.ensure(second)
+    a = manager.root / "workspaces/first/extensions"
+    b = manager.root / "workspaces/second/extensions"
+    for copy in (a, b):
+        assert not any(item.is_symlink() for item in copy.rglob("*"))
+        for name in ("fixture.theme-1.0.0", "linked-extension"):
+            assert (copy / name / "package.json").stat().st_ino != (extension / "package.json").stat().st_ino
+        record = json.loads((copy / "extensions.json").read_text())[0]
+        assert record["location"]["path"] == str(copy / extension.name)
+        assert record["location"]["fsPath"] == str(copy / extension.name)
+        assert record["location"]["external"] == (copy / extension.name).as_uri()
+        assert record["metadata"] == {"isPinned": True}
+        linked = json.loads((copy / "extensions.json").read_text())[1]
+        assert linked["location"]["path"] == str(copy / "external-link")
+        (copy / "external-link/package.json").write_text('{"name": "local"}')
+        assert (outside / "package.json").read_text() == '{"name": "external"}'
+    assert json.loads((profile / "extensions.json").read_text())[0]["location"]["path"] == str(a / extension.name)
+    assert (user / "settings.json").read_text() == (profile / "settings.json").read_text() == settings
+    (a / extension.name / "package.json").write_text('{"name": "changed"}')
+    assert (b / extension.name / "package.json").read_text() == (extension / "package.json").read_text() == '{"name": "theme"}'
+    shutil.rmtree(a / extension.name)  # uninstall in A
+    (a / "extensions.json").write_text("[]")
+    (a / "fixture.new-1.0.0").mkdir()  # install in A
+    (user / "settings.json").write_text('{"workbench.colorTheme": "Default Dark Modern"}')
+    await manager.close()
+    reopened = editors.WorkspaceCodeServers(startup_seconds=2, monitor_seconds=3600)
+    try:
+        await reopened.ensure(first)
+        await reopened.ensure(second)
+        assert not (a / extension.name).exists()
+        assert (a / "fixture.new-1.0.0").exists()
+        assert not (b / "fixture.new-1.0.0").exists()
+        assert (b / extension.name).exists() and extension.exists()
+        assert (a / "extensions.json").read_text() == "[]"
+        assert (legacy / "extensions.json").read_text() == json.dumps(manifest)
+        assert json.loads((user / "settings.json").read_text())["workbench.colorTheme"] == "Default Dark Modern"
+    finally:
+        await reopened.close()
+
+
+def test_failed_extension_seed_is_not_published_and_can_retry(fake_binary, monkeypatch):
+    manager = editors.WorkspaceCodeServers()
+    legacy = manager.root / "extensions"
+    legacy.mkdir(parents=True)
+    (legacy / "keep").write_text("legacy")
+    real_copy = shutil.copytree
+
+    def fail(source, destination, **kwargs):
+        Path(destination).mkdir()
+        (Path(destination) / "keep").write_text("partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(editors.shutil, "copytree", fail)
+    with pytest.raises(OSError, match="disk full"):
+        manager._directories("project")
+    target = manager.root / "workspaces/project/extensions"
+    assert not target.exists()
+    assert not list(target.parent.glob(".extensions-*"))
+    monkeypatch.setattr(editors.shutil, "copytree", real_copy)
+    assert manager._directories("project")[0] == target
+    assert (target / "keep").read_text() == (legacy / "keep").read_text() == "legacy"
+
+
+def test_existing_empty_extensions_are_authoritative_even_when_legacy_changes(fake_binary):
+    manager = editors.WorkspaceCodeServers()
+    extensions, _, _ = manager._directories("project")
+    legacy = manager.root / "extensions"
+    legacy.mkdir()
+    (legacy / "later-install").write_text("legacy")
+    reopened = editors.WorkspaceCodeServers()
+    assert reopened._directories("project")[0] == extensions
+    assert list(extensions.iterdir()) == []
 
 
 async def test_concurrent_requests_start_one_process(runtime, workspace):

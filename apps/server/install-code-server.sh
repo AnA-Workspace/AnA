@@ -22,6 +22,8 @@ curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 
     -o "$staging/$archive"
 echo "$sha256  $staging/$archive" | sha256sum -c -
 tar -xzf "$staging/$archive" -C "$staging" --no-same-owner
+# Scope browser state before publishing the verified standalone installation.
+python3 "$(dirname "$0")/patch-code-server-storage.py" "$staging/code-server-$version-linux-$arch"
 mkdir -p "$prefix/lib" "$prefix/bin"
 mv "$staging/code-server-$version-linux-$arch" "$prefix/lib/code-server-$version"
 ln -s "$prefix/lib/code-server-$version/bin/code-server" "$prefix/bin/code-server"
