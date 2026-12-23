@@ -9,7 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && apt-get install -y --no-install-recommends nodejs build-essential pkg-config python3 \
     # code-server 4.100.0 uses Node 20; newer releases require newer Node.
     # Native VS Code modules compile during npm's postinstall.
-    && npm install -g code-server@4.100.0 \
+    # Its root-install guard requires this lifecycle env value explicitly.
+    && npm_config_unsafe_perm=true npm install -g code-server@4.100.0 \
     # Tested fallback versions. The cli-updater service checks Codex and
     # OpenCode for new stable releases and switches the shared binaries only
     # after their required command-line flags pass a smoke check.
