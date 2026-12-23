@@ -1,12 +1,13 @@
 """Workspace review, imports, development commands and GitHub context."""
 import asyncio
 import contextlib
-import os
+import html
 import uuid
 from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from apps.server.app import workspace_github as forge, workspace_git as git
@@ -15,7 +16,8 @@ from apps.server.app.workspace_merge import merge_workspace
 from apps.server.app.workspace_dev_store import (
     read_settings, recent_activity, recent_tasks, record_activity, update_settings,
 )
-from apps.server.app.workspace_processes import PREVIEW_PORTS, check_key
+from apps.server.app.workspace_processes import PREVIEW_PORTS
+from apps.server.app.workspace_code_server import NO_STORE
 from packages.orchestrator import worktrees
 from packages.orchestrator.branch_store import create_branch
 from packages.orchestrator.branches import BranchError
@@ -32,14 +34,6 @@ async def find_workspace(app, workspace_id: str, *, owner: bool = True):
     if workspace is None:
         raise HTTPException(404, "작업 공간을 찾을 수 없습니다.")
     return workspace
-
-
-def authorized(request: Request) -> bool:
-    key = request.headers.get("x-ana-workspace-key", "")
-    if not key:
-        return False
-    check_key(key)
-    return True
 
 
 def model_dict(model: BaseModel) -> dict:
@@ -97,6 +91,36 @@ class GitHubAction(BaseModel):
 BASE = "/workspaces/{workspace_id}/development"
 
 
+@router.post(BASE + "/code-server")
+async def open_code_server(request: Request, workspace_id: str) -> dict:
+    workspace = await find_workspace(request.app, workspace_id)
+    manager = request.app.state.workspace_code_servers
+    entry = await manager.ensure(workspace)
+    token = manager.issue_ticket(workspace_id, entry)
+    url = request.url_for("launch_code_server", workspace_id=workspace_id).include_query_params(token=token)
+    return {"url": str(url)}
+
+
+@router.get(BASE + "/code-server/launch", response_class=HTMLResponse)
+async def launch_code_server(request: Request, workspace_id: str, token: str = "") -> HTMLResponse:
+    entry = await request.app.state.workspace_code_servers.consume_ticket(workspace_id, token)
+    hostname = request.url.hostname
+    if not hostname:
+        raise HTTPException(400, "서버 주소를 확인하세요.", headers=NO_STORE)
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    action = html.escape(f"http://{host}:{entry.port}/login?to=/", quote=True)
+    password = html.escape(entry.password, quote=True)
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><meta charset="utf-8">'
+        '<title>VS Code 열기</title><body><p>편집기를 여는 중입니다…</p>'
+        f'<form id="login" method="post" action="{action}">'
+        f'<input type="hidden" name="password" value="{password}">'
+        '<noscript><button type="submit">VS Code 열기</button></noscript></form>'
+        '<script>document.getElementById("login").submit()</script></body></html>',
+        headers=NO_STORE,
+    )
+
+
 class Remote(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
 
@@ -144,16 +168,15 @@ async def development(request: Request, workspace_id: str) -> dict:
     for item in activity:
         if item["kind"] == "command":
             item["data"].pop("log", None)
+    # Kept for older clients that check the field; the terminal is always enabled.
     return {"settings": settings, "activity": activity, "tasks": tasks, "processes": processes,
-            "terminal_enabled": bool(os.environ.get("ANA_WORKSPACE_TERMINAL_TOKEN"))}
+            "terminal_enabled": True}
 
 
 @router.patch(BASE)
 async def save_settings(request: Request, workspace_id: str, body: Settings) -> dict:
     workspace = await find_workspace(request.app, workspace_id)
     patch = model_dict(body)
-    if "commands" in patch:
-        check_key(request.headers.get("x-ana-workspace-key", ""))
     if body.preview:
         target = urlsplit(body.preview)
         if target.scheme not in ("http", "https") or not target.hostname or target.username or target.password:
@@ -186,7 +209,7 @@ async def import_workspace(request: Request, workspace_id: str, body: Checkout) 
     number = int(body.source)
     repo = await forge.repository(project.path)
     token = await token_for(request)
-    pull = await forge.github("GET", f"/repos/{repo}/pulls/{number}", authenticated=authorized(request) or bool(token), token=token)
+    pull = await forge.github("GET", f"/repos/{repo}/pulls/{number}", authenticated=True, token=token)
     branch_name = f"ana/pr/{number}"
     from packages.orchestrator.workspaces import list_branches
     for branch in await list_branches(pool, project.id):
@@ -299,12 +322,11 @@ async def github_view(request: Request, workspace_id: str) -> dict:
     repo = await forge.repository(workspace.path)
     settings = await read_settings(request.app.state.pool, workspace.id)
     return await forge.describe(repo, settings.get("issue"), settings.get("pull"),
-                                authenticated=authorized(request))
+                                authenticated=True)
 
 
 @router.post(BASE + "/github")
 async def github_action(request: Request, workspace_id: str, body: GitHubAction) -> dict:
-    check_key(request.headers.get("x-ana-workspace-key", ""))
     workspace = await find_workspace(request.app, workspace_id)
     repo = await forge.repository(workspace.path)
     pool = request.app.state.pool
@@ -336,7 +358,6 @@ class ProcessAction(BaseModel):
 
 @router.post(BASE + "/process")
 async def process_action(request: Request, workspace_id: str, body: ProcessAction) -> dict:
-    check_key(request.headers.get("x-ana-workspace-key", ""))
     workspace = await find_workspace(request.app, workspace_id)
     processes = request.app.state.workspace_processes
     if body.action == "start":
@@ -370,15 +391,11 @@ async def terminal(socket: WebSocket) -> None:
         return
     await socket.accept()
     try:
-        auth = await asyncio.wait_for(socket.receive_json(), timeout=5)
-        if not isinstance(auth, dict):
-            raise HTTPException(403, "터미널 인증에 실패했습니다.")
-        check_key(str(auth.get("key", "")))
         workspace = await find_workspace(socket.app, socket.query_params.get("workspace", ""))
         entry = await socket.app.state.workspace_processes.start(workspace, "terminal")
     except WebSocketDisconnect:
         return
-    except (HTTPException, TimeoutError, ValueError, OSError) as exc:
+    except (HTTPException, ValueError, OSError) as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else "터미널을 열지 못했습니다."
         await socket.close(code=1008, reason=str(detail)[:38])
         return
