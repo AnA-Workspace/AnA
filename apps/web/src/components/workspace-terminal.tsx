@@ -7,14 +7,14 @@ import "@xterm/xterm/css/xterm.css";
 import { wsBase } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 
-export function WorkspaceTerminal({ workspaceId, accessKey }: { workspaceId: string; accessKey: string }) {
+export function WorkspaceTerminal({ workspaceId }: { workspaceId: string }) {
   const host = useRef<HTMLDivElement>(null);
   const socketRef = useRef<WebSocket>(null);
   const [connection, setConnection] = useState<"connecting" | "open" | "closed">("connecting");
   const [restart, setRestart] = useState(0);
 
   useEffect(() => {
-    if (!host.current || !accessKey) return;
+    if (!host.current) return;
     const node = host.current;
     const terminal = new Terminal({ cursorBlink: true, scrollback: 3000, fontSize: 13,
       theme: { background: "#171a21", foreground: "#e0e5f0" } });
@@ -36,7 +36,6 @@ export function WorkspaceTerminal({ workspaceId, accessKey }: { workspaceId: str
     const observer = new ResizeObserver(fitNow);
     observer.observe(node);
     socket.onopen = () => {
-      send({ key: accessKey });
       fitNow();
       send({ type: "resize", rows: terminal.rows, cols: terminal.cols });
     };
@@ -57,7 +56,7 @@ export function WorkspaceTerminal({ workspaceId, accessKey }: { workspaceId: str
       socket.onmessage = null;
       socket.close();
     };
-  }, [workspaceId, accessKey, restart]);
+  }, [workspaceId, restart]);
 
   return <section className="flex min-h-0 flex-1 flex-col gap-3">
     <div className="flex items-center justify-between">

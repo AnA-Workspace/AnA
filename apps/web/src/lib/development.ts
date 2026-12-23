@@ -28,7 +28,7 @@ export type Activity = {
 };
 export type ProcessView = { name: string; running: boolean; exit_code: number | null; port: number | null; ready?: boolean; log?: string };
 export type Development = {
-  settings: DevSettings; activity: Activity[]; tasks: TaskState[]; processes: ProcessView[]; terminal_enabled: boolean;
+  settings: DevSettings; activity: Activity[]; tasks: TaskState[]; processes: ProcessView[];
 };
 type LinkItem = { number: number; title: string; url: string; state: string; body: string };
 export type GitHubView = {
@@ -43,10 +43,10 @@ export function dev<T>(id: string, suffix = "", options?: RequestInit) {
   return api<T>(`/workspaces/${encodeURIComponent(id)}/development${suffix}`, options);
 }
 
-export function devWrite<T>(id: string, suffix: string, body: object, method = "POST", key?: string) {
+export function devWrite<T>(id: string, suffix: string, body: object, method = "POST") {
   return dev<T>(id, suffix, {
     method,
-    headers: { "content-type": "application/json", ...(key ? { "x-ana-workspace-key": key } : {}) },
+    headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
 }
@@ -68,8 +68,3 @@ export function serviceAddress(port: number) {
   url.hash = "";
   return url.href;
 }
-
-// The operator key follows the current browser window and is cleared when it reloads.
-let workspaceAccessKey = "";
-export function currentWorkspaceAccessKey() { return workspaceAccessKey; }
-export function rememberWorkspaceAccessKey(key: string) { workspaceAccessKey = key; }

@@ -4,7 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { GitBranchPlusIcon } from "lucide-react";
 import { createBranch, fetchBranchCapability, fetchBranchNameSuggestion, type WorkspaceSummary } from "@/lib/api";
 import { rememberWorkspace } from "@/hooks/use-workspaces";
-import { currentWorkspaceAccessKey, dev, devWrite, type CheckoutOptions } from "@/lib/development";
+import { dev, devWrite, type CheckoutOptions } from "@/lib/development";
 import { publishWorkspaceChange } from "@/lib/workspace-changes";
 import { useTabs } from "@/components/tabs";
 import { Button } from "@/components/ui/button";
@@ -62,7 +62,7 @@ export function CreateBranchDialog({ project, onClose }: {
     try {
       const branch = mode === "new"
         ? await createBranch(project.id, name.trim(), ref, startRef)
-        : await devWrite<WorkspaceSummary>(project.id, "/import", { mode, source: source.trim(), name: name.trim() }, "POST", currentWorkspaceAccessKey());
+        : await devWrite<WorkspaceSummary>(project.id, "/import", { mode, source: source.trim(), name: name.trim() }, "POST");
       rememberWorkspace({ ...project, ...branch });
       publishWorkspaceChange({ list: true, files: "all" });
       onClose();

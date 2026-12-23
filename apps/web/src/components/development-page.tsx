@@ -2,9 +2,9 @@
 
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import dynamic from "next/dynamic";
-import { ExternalLinkIcon, EyeIcon, EyeOffIcon, FileDiffIcon, GitPullRequestIcon, ListChecksIcon, PlayIcon, TerminalIcon } from "lucide-react";
+import { ExternalLinkIcon, FileDiffIcon, GitPullRequestIcon, ListChecksIcon, PlayIcon, TerminalIcon } from "lucide-react";
 import { TaskRecord, PendingList, taskStatus } from "@/components/workspace-task-status";
-import { SelectionRail, WorkspaceAction } from "@/components/workbench-controls";
+import { SelectionRail } from "@/components/workbench-controls";
 import { DevelopmentChanges } from "@/components/development-changes";
 import { PageShell } from "@/components/page-shell";
 import { useTabs } from "@/components/tabs";
@@ -14,7 +14,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { useWorkspaces } from "@/hooks/use-workspaces";
 import { readChatDraft, writeChatDraft } from "@/lib/chat-draft";
 import {
-  currentWorkspaceAccessKey, rememberWorkspaceAccessKey,
   dev, devWrite, developmentHref, pendingRequests, serviceAddress, type Activity, type Command,
   type Development, type DevPanel, type GitHubView, type PendingRequest, type ProcessView,
 } from "@/lib/development";
@@ -55,8 +54,8 @@ function ActivityLog({ entries }: { entries: Activity[] }) {
   </ol>;
 }
 
-function RunPanel({ workspaceId, data, accessKey, refresh, onPreview, onAsk }: {
-  workspaceId: string; data: Development; accessKey: string; refresh: () => void;
+function RunPanel({ workspaceId, data, refresh, onPreview, onAsk }: {
+  workspaceId: string; data: Development; refresh: () => void;
   onPreview: (url: string) => void; onAsk: (text: string) => void;
 }) {
   const [name, setName] = useState("");
@@ -71,7 +70,7 @@ function RunPanel({ workspaceId, data, accessKey, refresh, onPreview, onAsk }: {
     setBusy(true);
     setError("");
     try {
-      await devWrite(workspaceId, "", { commands }, "PATCH", accessKey);
+      await devWrite(workspaceId, "", { commands }, "PATCH");
       refresh();
     } catch (cause) {
       setError(String(cause));
@@ -92,7 +91,7 @@ function RunPanel({ workspaceId, data, accessKey, refresh, onPreview, onAsk }: {
 
   const requestProcess = useCallback(async (name: string, action: "start" | "stop" | "logs") => {
     try {
-      const next = await devWrite<ProcessView>(workspaceId, "/process", { name, action }, "POST", accessKey);
+      const next = await devWrite<ProcessView>(workspaceId, "/process", { name, action }, "POST");
       setLog(next);
       setError("");
       if (action !== "logs") {
@@ -102,21 +101,21 @@ function RunPanel({ workspaceId, data, accessKey, refresh, onPreview, onAsk }: {
     } catch (cause) {
       setError(String(cause));
     }
-  }, [workspaceId, accessKey, refresh]);
+  }, [workspaceId, refresh]);
 
   const activeLog = log?.running ? log.name : "";
   useEffect(() => {
-    if (!activeLog || !accessKey) return;
+    if (!activeLog) return;
     const timer = window.setInterval(() => { void requestProcess(activeLog, "logs"); }, 2200);
     return () => window.clearInterval(timer);
-  }, [activeLog, accessKey, requestProcess]);
+  }, [activeLog, requestProcess]);
 
   return <div className="flex flex-col gap-4">
     <form onSubmit={add} className="grid gap-2 rounded-lg border p-3 sm:grid-cols-[1fr_2fr_7rem_auto]">
       <Input aria-label="명령 이름" placeholder="예) 테스트" value={name} onChange={(event) => setName(event.target.value)} />
       <Input aria-label="실행 명령" placeholder="예) npm test" value={command} onChange={(event) => setCommand(event.target.value)} className="font-mono" />
       <Input aria-label="미리보기 포트" placeholder="포트 (선택)" type="number" min={8300} max={8319} value={port} onChange={(event) => setPort(event.target.value)} />
-      <Button type="submit" size="sm" disabled={!accessKey || busy || !name.trim() || !command.trim()}>명령 저장</Button>
+      <Button type="submit" size="sm" disabled={busy || !name.trim() || !command.trim()}>명령 저장</Button>
     </form>
     {commands.map((item) => {
       const process = data.processes.find((entry) => entry.name === item.name);
@@ -125,11 +124,11 @@ function RunPanel({ workspaceId, data, accessKey, refresh, onPreview, onAsk }: {
           <div className="text-sm font-medium">{item.name} {process?.running ? "· 실행 중" : process ? `· 종료 ${process.exit_code}` : ""}</div>
           <code className="break-all text-xs text-muted-foreground">{item.command}</code>
         </div>
-        <Button size="sm" disabled={!accessKey} onClick={() => void requestProcess(item.name, process?.running ? "stop" : "start")}>{process?.running ? "정지" : "시작"}</Button>
-        <Button size="sm" variant="outline" disabled={!accessKey} onClick={() => void requestProcess(item.name, "logs")}>로그</Button>
+        <Button size="sm" onClick={() => void requestProcess(item.name, process?.running ? "stop" : "start")}>{process?.running ? "정지" : "시작"}</Button>
+        <Button size="sm" variant="outline" onClick={() => void requestProcess(item.name, "logs")}>로그</Button>
         {process?.ready && process.port && <Button size="sm" variant="outline" onClick={() => onPreview(serviceAddress(process.port!))}>미리보기</Button>}
-        <Button size="sm" variant="ghost" disabled={!accessKey || busy || process?.running} onClick={() => { setName(item.name); setCommand(item.command); setPort(item.port?.toString() ?? ""); }}>편집</Button>
-        <Button size="sm" variant="ghost" disabled={!accessKey || busy || process?.running} onClick={() => void save(commands.filter((other) => other.name !== item.name))}>삭제</Button>
+        <Button size="sm" variant="ghost" disabled={busy || process?.running} onClick={() => { setName(item.name); setCommand(item.command); setPort(item.port?.toString() ?? ""); }}>편집</Button>
+        <Button size="sm" variant="ghost" disabled={busy || process?.running} onClick={() => void save(commands.filter((other) => other.name !== item.name))}>삭제</Button>
       </article>;
     })}
     {log && <section className="space-y-2 rounded-lg border p-3">
@@ -143,7 +142,7 @@ function RunPanel({ workspaceId, data, accessKey, refresh, onPreview, onAsk }: {
   </div>;
 }
 
-function GitHubPanel({ workspaceId, settings, accessKey, refresh }: { workspaceId: string; settings: Development["settings"]; accessKey: string; refresh: () => void }) {
+function GitHubPanel({ workspaceId, settings, refresh }: { workspaceId: string; settings: Development["settings"]; refresh: () => void }) {
   const [issue, setIssue] = useState(settings.issue?.toString() ?? "");
   const [pull, setPull] = useState(settings.pull?.toString() ?? "");
   const [data, setData] = useState<GitHubView>();
@@ -157,13 +156,11 @@ function GitHubPanel({ workspaceId, settings, accessKey, refresh }: { workspaceI
 
   const reload = useCallback(async () => {
     try {
-      setData(await dev<GitHubView>(workspaceId, "/github", {
-        headers: accessKey ? { "x-ana-workspace-key": accessKey } : {},
-      }));
+      setData(await dev<GitHubView>(workspaceId, "/github"));
       setConfirmSha("");
       setError("");
     } catch (cause) { setError(String(cause)); }
-  }, [workspaceId, accessKey]);
+  }, [workspaceId]);
 
   useEffect(() => { void Promise.resolve().then(reload); }, [reload]);
 
@@ -185,7 +182,7 @@ function GitHubPanel({ workspaceId, settings, accessKey, refresh }: { workspaceI
     setStatus("");
     try {
       const result = await devWrite<{ number: number; status?: string; detail?: string }>(
-        workspaceId, "/github", { action, name, base, body, sha: confirmSha, pull: data?.pull?.number }, "POST", accessKey);
+        workspaceId, "/github", { action, name, base, body, sha: confirmSha, pull: data?.pull?.number }, "POST");
       setPull(String(result.number));
       setStatus(result.detail || (action === "create" ? `PR #${result.number} 생성됨` : "병합 완료"));
       await reload();
@@ -223,14 +220,14 @@ function GitHubPanel({ workspaceId, settings, accessKey, refresh }: { workspaceI
         </article>)}
         {data.pull.state === "open" && (confirmSha
           ? <Button size="sm" onClick={() => void act("merge")} disabled={busy}>PR #{data.pull.number} 병합 확인</Button>
-          : <Button size="sm" variant="outline" disabled={!accessKey} onClick={() => setConfirmSha(data.pull!.head)}>GitHub에서 병합</Button>)}
+          : <Button size="sm" variant="outline" onClick={() => setConfirmSha(data.pull!.head)}>GitHub에서 병합</Button>)}
       </section>}
       <section className="space-y-2 rounded-md border p-3">
         <h2 className="text-sm font-medium">현재 브랜치에서 PR 만들기</h2>
         <Input aria-label="PR 제목" placeholder="PR 제목" value={name} onChange={(event) => setName(event.target.value)} />
         <Input aria-label="PR 대상 브랜치" placeholder="대상 브랜치 (예: main)" value={base} onChange={(event) => setBase(event.target.value)} />
         <Textarea aria-label="PR 본문" placeholder="변경 내용" value={body} onChange={(event) => setBody(event.target.value)} />
-        <Button size="sm" disabled={!accessKey || busy || !base.trim() || !name.trim()} onClick={() => void act("create")}>PR 생성</Button>
+        <Button size="sm" disabled={busy || !base.trim() || !name.trim()} onClick={() => void act("create")}>PR 생성</Button>
       </section>
     </>}
     {status && <p role="status" className="text-sm">{status}</p>}
@@ -244,9 +241,6 @@ export function DevelopmentPage({ workspaceId, panel }: { workspaceId: string; p
   const workspace = workspaces?.find((item) => item.id === workspaceId);
   const [data, setData] = useState<Development>();
   const [error, setError] = useState("");
-  const [keyDraft, setKeyDraft] = useState(currentWorkspaceAccessKey);
-  const [showKey, setShowKey] = useState(false);
-  const [accessKey, setAccessKey] = useState(currentWorkspaceAccessKey);
   const [preview, setPreview] = useState("");
   const [requests, setRequests] = useState<PendingRequest[]>([]);
   const current = PANELS.find((item) => item.id === panel) ?? PANELS[0];
@@ -292,11 +286,10 @@ export function DevelopmentPage({ workspaceId, panel }: { workspaceId: string; p
   } else if (!data) {
     content = <p role="status" className="text-sm text-muted-foreground">{error ? "작업 공간을 열지 못했습니다." : "작업 공간 불러오는 중…"}</p>;
   } else if (panel === "terminal") {
-    content = accessKey ? <Terminal workspaceId={workspaceId} accessKey={accessKey} />
-      : <p className="text-sm text-muted-foreground">실행 키를 입력하면 터미널을 연결합니다.</p>;
+    content = <Terminal workspaceId={workspaceId} />;
   } else if (panel === "run") {
     content = <>
-      <RunPanel workspaceId={workspaceId} data={data} accessKey={accessKey} refresh={refresh} onPreview={openPreview} onAsk={ask} />
+      <RunPanel workspaceId={workspaceId} data={data} refresh={refresh} onPreview={openPreview} onAsk={ask} />
       <form className="flex gap-2" onSubmit={(event) => { event.preventDefault(); openPreview(preview || data.settings.preview || ""); }}>
         <Input aria-label="미리보기 주소" placeholder={data.settings.preview || "http://localhost:8300"} value={preview}
           onChange={(event) => setPreview(event.target.value)} type="url" />
@@ -304,7 +297,7 @@ export function DevelopmentPage({ workspaceId, panel }: { workspaceId: string; p
       </form>
     </>;
   } else if (panel === "links") {
-    content = <GitHubPanel workspaceId={workspaceId} settings={data.settings} accessKey={accessKey} refresh={refresh} />;
+    content = <GitHubPanel workspaceId={workspaceId} settings={data.settings} refresh={refresh} />;
   } else {
     content = <>
       <h2 className="text-sm font-medium">내 입력 필요</h2>
@@ -329,20 +322,6 @@ export function DevelopmentPage({ workspaceId, panel }: { workspaceId: string; p
           </Button>)}
         </SelectionRail>
       </nav>
-      {(panel === "run" || panel === "terminal" || panel === "links") && data && <div className="shrink-0">
-        {data.terminal_enabled ? <form className="space-y-1.5" onSubmit={(event) => { event.preventDefault(); setAccessKey(keyDraft); rememberWorkspaceAccessKey(keyDraft); setShowKey(false); }}>
-          <label htmlFor="workspace-access-key" className="block text-sm font-medium">작업 공간 실행 키</label>
-          <div className="flex items-center gap-2">
-            <Input id="workspace-access-key" type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false}
-              className="min-w-0 flex-1 font-mono" value={keyDraft} onChange={(event) => setKeyDraft(event.target.value)} />
-            <WorkspaceAction caption={showKey ? "실행 키 숨기기" : "실행 키 표시"} aria-pressed={showKey}
-              type="button" variant="ghost" size="icon" onClick={() => setShowKey(!showKey)}>
-              {showKey ? <EyeOffIcon /> : <EyeIcon />}
-            </WorkspaceAction>
-            <Button type="submit" size="sm" className="workbench-touch" variant="outline" disabled={!keyDraft}>연결</Button>
-          </div>
-        </form> : <p className="text-xs text-muted-foreground">서버의 ANA_WORKSPACE_TERMINAL_TOKEN 설정이 필요합니다.</p>}
-      </div>}
       {content}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     </div>
