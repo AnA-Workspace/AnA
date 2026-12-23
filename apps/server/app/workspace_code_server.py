@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import shutil
 import signal
+import tempfile
 import time
 from dataclasses import dataclass, field
 
@@ -84,10 +85,27 @@ class WorkspaceCodeServers:
     def _directories(self, workspace_id: str) -> tuple[Path, Path, Path]:
         if not workspace_id or Path(workspace_id).name != workspace_id or workspace_id in (".", ".."):
             raise HTTPException(422, "작업 공간 ID를 확인하세요.")
-        extensions = self.root / "extensions"
         data = self.root / "workspaces" / workspace_id / "user-data"
-        extensions.mkdir(parents=True, exist_ok=True)
         (data / "User").mkdir(parents=True, exist_ok=True)
+        extensions = data.parent / "extensions"
+        legacy = self.root / "extensions"
+        if not extensions.exists():
+            # Publish only a complete independent copy. A failed/interrupted seed
+            # never becomes the live directory; an existing (even empty) one is
+            # authoritative, so removed extensions stay removed after restart.
+            with tempfile.TemporaryDirectory(prefix=".extensions-", dir=data.parent) as scratch:
+                staged = Path(scratch) / "extensions"
+                if legacy.exists():
+                    shutil.copytree(legacy, staged, symlinks=False)
+                    self._rebase_extensions(staged / "extensions.json", legacy, extensions)
+                else:
+                    staged.mkdir()
+                staged.rename(extensions)
+        # Named profiles also keep extension manifests under the existing User
+        # directory. Retain their membership/metadata, but stop following legacy
+        # absolute extension locations. Settings and all other files stay intact.
+        for manifest in (data / "User" / "profiles").glob("*/extensions.json"):
+            self._rebase_extensions(manifest, legacy, extensions)
         defaults = self.root / "settings.json"
         if not defaults.exists():
             defaults.write_text(json.dumps(DEFAULT_SETTINGS, indent=2) + "\n")
@@ -99,6 +117,50 @@ class WorkspaceCodeServers:
         config = data.parent / "config.yaml"
         config.write_text("{}\n")
         return extensions, data, config
+
+    @staticmethod
+    def _rebase_extensions(manifest: Path, source: Path, destination: Path) -> None:
+        if not manifest.exists():
+            return
+        source, destination = source.absolute(), destination.absolute()
+        try:
+            records = json.loads(manifest.read_text())
+            changed = False
+            for record in records:
+                location = record.get("location", {})
+                if location.get("scheme") != "file":
+                    continue
+                old = location.get("path", location.get("fsPath"))
+                if old and Path(old).is_relative_to(source):
+                    relative = Path(old).relative_to(source)
+                else:
+                    # VS Code prefers relativeLocation, including for linked
+                    # legacy extensions whose absolute URI points elsewhere.
+                    relative = Path(record.get("relativeLocation", ""))
+                    if (not record.get("relativeLocation") or relative.is_absolute()
+                            or ".." in relative.parts or not (source / relative).exists()):
+                        continue
+                new = str(destination / relative)
+                if location.get("path") != new or location.get("fsPath", new) != new:
+                    location["path"] = new
+                    if "fsPath" in location:
+                        location["fsPath"] = new
+                    if "external" in location:
+                        location["external"] = Path(new).as_uri()
+                    changed = True
+        except (ValueError, TypeError, AttributeError):
+            raise OSError(f"Invalid extension manifest: {manifest}") from None
+        if changed:
+            # Atomic replacement keeps an existing profile readable on failure.
+            with tempfile.NamedTemporaryFile(dir=manifest.parent, delete=False) as temporary:
+                pending = Path(temporary.name)
+                try:
+                    temporary.write((json.dumps(records) + "\n").encode())
+                    temporary.close()
+                    shutil.copymode(manifest, pending)
+                    pending.replace(manifest)
+                finally:
+                    pending.unlink(missing_ok=True)
 
     async def ensure(self, workspace) -> CodeServer:
         async with self.lock:

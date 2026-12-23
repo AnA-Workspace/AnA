@@ -1,6 +1,7 @@
 FROM python:3.13-slim
 
 COPY apps/server/install-code-server.sh /tmp/install-code-server.sh
+COPY apps/server/patch-code-server-storage.py /tmp/patch-code-server-storage.py
 
 # docker-cli (the client only — `docker.io` on Debian 13 ships the daemon and
 # not /usr/bin/docker). Used only when per-workspace containers are switched
@@ -12,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     # Standalone 4.100.0 bundles Node 20 and native modules, avoiding nested
     # npm installs in code-server's postinstall. System Node stays for CLIs.
     && sh /tmp/install-code-server.sh \
-    && rm /tmp/install-code-server.sh \
+    && rm /tmp/install-code-server.sh /tmp/patch-code-server-storage.py \
     # Tested fallback versions. The cli-updater service checks Codex and
     # OpenCode for new stable releases and switches the shared binaries only
     # after their required command-line flags pass a smoke check.

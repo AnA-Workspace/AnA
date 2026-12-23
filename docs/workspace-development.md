@@ -62,8 +62,9 @@ code-server는 [공식 standalone 배포본](https://github.com/coder/code-serve
 
 상태 디렉터리는 `ANA_STATE_DIR` (기본 `~/.ana`)입니다.
 
-- 공용 확장: `code-server/extensions`. 한 편집기에서 설치한 확장을 다른 프로젝트에서도
-  사용합니다. 이미 열린 다른 편집기에서는 창을 다시 로드해야 할 수 있습니다.
+- 프로젝트별 확장: `code-server/workspaces/<작업 공간 ID>/extensions`. 설치·업데이트·삭제는
+  해당 작업 공간에만 적용됩니다. 브랜치는 독립 ID를 사용하고, 대화는 기존 정책대로
+  소유 프로젝트의 편집기와 설정을 사용합니다.
 - 프로젝트별 데이터: `code-server/workspaces/<작업 공간 ID>/user-data`.
   동시에 실행되는 프로젝트가 데이터 디렉터리를 공유하지 않습니다.
 - 공용 초기 설정: `code-server/settings.json`. 처음 실행할 때 기본값을 만들고, 새
@@ -71,11 +72,83 @@ code-server는 [공식 standalone 배포본](https://github.com/coder/code-serve
   덮어쓰지 않습니다. 공용 설정을 바꾸어도 기존 프로젝트에는 자동 적용되지 않습니다.
   저장소의 `.vscode/settings.json`은 VS Code의 일반 규칙대로 우선 적용됩니다.
 
-운영자가 확장을 미리 설치하려면 서버 서비스 사용자로 다음 명령을 실행할 수 있습니다.
-이 문서의 명령은 안내이며 자동 실행하지 않습니다.
+### 기존 데이터의 초기화·이전 정책
+
+처음 열 때 프로젝트별 `extensions`가 없으면 기존 `code-server/extensions`를 독립 복사합니다.
+파일·디렉터리 심볼릭 링크는 내용을 복사하고 하드 링크를 만들지 않습니다. 복사본의
+`extensions.json`과 기존 사용자 데이터의 이름 있는 프로필 `User/profiles/*/extensions.json`에서
+레거시 확장을 가리키는 파일 경로를 프로젝트별 경로로 바꿉니다. 확장 목록·버전·메타데이터와
+기존 `settings.json`은 유지합니다. 원래 공용 확장 디렉터리는 수정하거나 지우지 않습니다.
+
+복사는 같은 파일시스템의 임시 디렉터리에서 완료한 뒤 이름을 바꾸어 게시합니다. 복사 실패는
+편집기를 시작하지 않고 503을 반환하며 다음 실행에서 다시 시도할 수 있습니다. 이미 존재하는
+프로젝트 확장 디렉터리는 비어 있어도 다시 복사하지 않으므로 삭제한 확장이 재시작 때
+돌아오지 않습니다. 공용 확장이 없으면 빈 디렉터리로 한 번 초기화합니다. 공용 확장의 이후
+변경은 기존 프로젝트에 동기화하지 않습니다. 초기 복사에 확장 크기만큼 추가 디스크 공간이
+필요합니다. 강제 종료로 남은 `.extensions-*` 임시 디렉터리는 사용하지 않으며 자동으로
+삭제하지 않습니다. 정상적인 복사 실패 때는 해당 시도의 임시 파일만 정리합니다.
+
+운영자가 특정 프로젝트에 확장을 설치하려면 먼저 그 프로젝트의 VS Code 버튼으로 초기화한
+뒤, 실제 작업 공간 ID를 넣어 서버 서비스 사용자로 실행할 수 있습니다. 다음 명령은 안내이며
+자동 실행하지 않습니다. 공용 경로에 직접 설치해도 이미 초기화한 프로젝트에는 적용되지 않습니다.
 
 ```bash
-docker compose exec server sh -lc 'code-server --extensions-dir "${ANA_STATE_DIR:-$HOME/.ana}/code-server/extensions" --install-extension publisher.extension'
+docker compose exec -e WORKSPACE_ID=actual-workspace-id server sh -lc '
+  project="${ANA_STATE_DIR:-$HOME/.ana}/code-server/workspaces/$WORKSPACE_ID"
+  code-server --config "$project/config.yaml" --user-data-dir "$project/user-data" \
+    --extensions-dir "$project/extensions" --install-extension publisher.extension
+'
+```
+
+### 테마·확장 활성 상태와 브라우저 저장소
+
+기존 서버는 이미 사용자 설정 파일을 작업 공간별로 분리했습니다. 테마 문제를 파일 경로
+공유로 단정하지 않습니다. 고정 code-server 4.100.0에는 두 가지 추가 공유 경로가 있습니다.
+설치된 테마 확장 자체가 공용 디렉터리에 있었고, 테마 캐시·전역 확장 비활성 목록 등은
+브라우저의 origin(호스트·포트)별 global/profile IndexedDB에 저장됩니다. ANA는 종료한 편집기의
+포트를 다른 프로젝트에 재사용하므로 파일 분리만으로 이 상태를 분리할 수 없습니다.
+
+근거는 고정 리비전 `d0e20d514d247470f110d48573d15604b141b81b`의
+[local-storage.diff](https://github.com/coder/code-server/blob/d0e20d514d247470f110d48573d15604b141b81b/patches/local-storage.diff),
+[unique-db.diff](https://github.com/coder/code-server/blob/d0e20d514d247470f110d48573d15604b141b81b/patches/unique-db.diff)와
+VS Code 1.100.0의
+[storageService.ts](https://github.com/microsoft/vscode/blob/1.100.0/src/vs/workbench/services/storage/browser/storageService.ts),
+[workbenchThemeService.ts](https://github.com/microsoft/vscode/blob/1.100.0/src/vs/workbench/services/themes/browser/workbenchThemeService.ts)입니다.
+`local-storage.diff`는 설정 파일을 서버로 옮기지만 IndexedDB 상태는 남겨 두며,
+`unique-db.diff`는 workspace DB만 구분합니다. 기존 사용자 설정이 실제로 덮어써졌다는
+증거는 없습니다. 테마 캐시 충돌과 공유 테마 확장의 삭제·비활성 영향은 별개의 문제입니다.
+
+설치기는 공식 아카이브의 SHA-256을 먼저 검증하고, 설치를 게시하기 전에
+`apps/server/patch-code-server-storage.py`를 실행합니다. 대상은 설치 트리의
+`lib/vscode/out/vs/code/browser/workbench/workbench.js`입니다. amd64/arm64 공식 번들의
+이 파일은 모두 SHA-256
+`d705b90609b5318a1daeb7fadf26c529055468ee36ec1fd9176ef2886938b4db`로 일치합니다.
+패치는 버전 4.100.0, 시작 구문과 각 대상의 개수를 확인하고 다르면 설치 전에 실패합니다.
+이미 패치된 파일에 재적용해도 명시적으로 실패하므로 검증된 새 아카이브에서 실행해야 합니다.
+
+패치는 서버가 전달한 안정적인 `userDataPath`를 URL 인코딩해 저장소 이름 뒤에 붙입니다.
+비밀번호·실행 토큰·일시적인 포트를 식별자로 쓰지 않습니다. global/profile/workspace
+IndexedDB와 대응 BroadcastChannel, 파일·설정 캐시 DB의 변경 채널을 함께 구분합니다.
+localStorage의 프로필 목록·연결, 기본 설정 캐시 표식, 테마 splash 캐시, secret provider 키도
+같은 방식으로 구분합니다. 브라우저 콜백 페이지의 일회용 요청 키는 그대로 유지합니다.
+
+기존 브라우저 DB와 localStorage는 삭제하지 않고 새 작업 공간별 이름을 사용합니다.
+이전에 여러 프로젝트가 공유한 브라우저 전용 상태는 소유자를 알 수 없어 임의로 복사하지
+않습니다. 기존 파일의 테마·사용자 설정과 확장 파일은 유지되지만, 브라우저에만 있던 확장
+활성 선택과 사용자 프로필 연결은 처음에 다시 선택해야 할 수 있습니다. 기존 이름 있는
+프로필의 파일도 보존합니다. 같은 브라우저·origin에서 다시 열면 새 상태가 유지됩니다.
+다른 브라우저나 다른 origin(포트 포함)으로 옮겨 다니는 브라우저 전용 상태의 동기화는
+추가하지 않습니다. OS 테마 자동 감지는 VS Code 사용자 설정의 일반 규칙을 따릅니다.
+
+실제 Chromium 검증을 재현하려면 별도 임시 경로에서 다음 명령을 실행할 수 있습니다.
+`--source`에는 체크섬을 검증해 압축을 푼 **아직 패치하지 않은** 공식 4.100.0 배포본을
+지정하세요. 해당 설치를 독립 복사한 뒤 그 복사본만 패치하고, 합성 VSIX와 loopback 포트로
+A/B/A/B를 같은 origin에서 실행합니다. Chromium과 Python `websockets`가 필요합니다.
+
+```bash
+python -m apps.server.tests.smoke_code_server_isolation \
+  --source /tmp/code-server-4.100.0-linux-amd64 \
+  --artifacts "/tmp/ana-editor-probe-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
 ## 실행 정책과 포트
@@ -135,5 +208,7 @@ docker compose ps server
 ```
 
 서버 재생성 중 연결과 실행 중 작업은 중단되므로 먼저 작업을 마치세요. 이후 파일
-탐색기 버튼으로 새 탭 로그인, 실제 체크아웃 경로, 다른 프로젝트의 공용 확장을
-확인하세요. 설치 오류(503)가 나면 이미지 재빌드 여부와 상태 볼륨 권한을 확인합니다.
+탐색기 버튼으로 A/B 프로젝트를 열어 A의 테마 변경·확장 설치/삭제/비활성화가 B에
+영향을 주지 않는지 확인하고, 각각 다시 열어 상태가 유지되는지 확인하세요. 기존 탭은
+닫고 버튼으로 다시 여세요. 설치 오류(503)가 나면 이미지 재빌드 여부와 상태 볼륨 권한을
+확인합니다. 패치 대상 불일치는 설치 로그에 표시되며 임의로 검사나 체크섬을 건너뛰지 마세요.
