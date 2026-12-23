@@ -50,7 +50,7 @@ def test_syntax_highlighting():
             elif path.endswith("/development/remote"):
                 route.fulfill(json={"url": "", "upstream": "", "ahead": None, "behind": None})
             elif path.endswith("/development"):
-                route.fulfill(json={"settings": {}, "activity": [], "tasks": [], "processes": [], "terminal_enabled": False})
+                route.fulfill(json={"settings": {}, "activity": [], "tasks": [], "processes": []})
             else:
                 route.fulfill(json={"workspaces": []})
 

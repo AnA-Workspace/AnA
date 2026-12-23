@@ -1,7 +1,7 @@
 """Review, resume, search, terminals and independent chat in a disposable stack.
 
-Use scripts/e2e-stack.sh or pass ANA_E2E_WEB, ANA_E2E_API, and an isolated
-ANA_E2E_TERMINAL_KEY. It deliberately creates and edits fixture repositories.
+Use scripts/e2e-stack.sh or pass ANA_E2E_WEB and ANA_E2E_API. It deliberately
+creates and edits fixture repositories.
 """
 import os
 import time
@@ -10,7 +10,6 @@ from playwright.sync_api import expect, sync_playwright
 
 WEB = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3211")
 API = os.environ.get("ANA_E2E_API", "http://127.0.0.1:8123")
-KEY = os.environ.get("ANA_E2E_TERMINAL_KEY", "e2e-terminal")
 STAMP = time.time_ns()
 
 
@@ -32,18 +31,17 @@ with sync_playwright() as p:
         return f"{API}/workspaces/{workspace['id']}/development{suffix}"
 
     def run(workspace, command):
-        headers = {"x-ana-workspace-key": KEY}
         commands = ok(page.request.get(dev(workspace)))["settings"].get("commands", [])
         commands = [entry for entry in commands if entry["name"] != "Fixture"]
         commands.append({"name": "Fixture", "command": command})
-        ok(page.request.patch(dev(workspace), headers=headers, data={"commands": commands}))
-        result = ok(page.request.post(dev(workspace, "/process"), headers=headers,
+        ok(page.request.patch(dev(workspace), data={"commands": commands}))
+        result = ok(page.request.post(dev(workspace, "/process"),
                                       data={"name": "Fixture", "action": "start"}))
         for _ in range(50):
             if not result["running"]:
                 break
             page.wait_for_timeout(100)
-            result = ok(page.request.post(dev(workspace, "/process"), headers=headers,
+            result = ok(page.request.post(dev(workspace, "/process"),
                                           data={"name": "Fixture", "action": "logs"}))
         assert result["exit_code"] == 0, result
         return result.get("log", "")
@@ -120,8 +118,8 @@ with sync_playwright() as p:
 
     page.get_by_role("button", name="작업 공간 도구").click()
     page.get_by_role("button", name="터미널", exact=True).click()
-    page.get_by_role("textbox", name="작업 공간 실행 키").fill(KEY)
-    page.get_by_role("button", name="연결", exact=True).click()
+    expect(page.get_by_text("작업 공간 실행 키")).to_have_count(0)
+    expect(page.get_by_role("textbox", name="작업 공간 실행 키")).to_have_count(0)
     expect(page.get_by_role("status").filter(has_text="연결됨")).to_be_visible(timeout=15000)
     terminal = page.locator(".xterm-helper-textarea")
     terminal.focus()
