@@ -14,11 +14,51 @@ code-server가 그때 시작되고 새 탭에서 자동 로그인됩니다. 대�
 
 ## 환경과 확장
 
-서버 이미지의 모든 프로젝트는 Node 20과 고정 버전 `code-server@4.100.0`을
-사용합니다 ([버전의 Node 요구 사항](https://github.com/coder/code-server/blob/v4.100.0/package.json),
-[npm 설치 의존성](https://github.com/coder/code-server/blob/v4.100.0/docs/npm.md)).
+서버 이미지는 시스템 Node 20과 고정 버전 `code-server 4.100.0`을 사용합니다.
+code-server는 [공식 standalone 배포본](https://github.com/coder/code-server/releases/tag/v4.100.0)의
+번들 Node 20.19.0과 미리 빌드된 네이티브 모듈로 실행됩니다. 다른 CLI는 기존처럼
+시스템 Node를 사용합니다. 설치기는 Debian 아키텍처 `amd64`와 `arm64`만 허용하며
+다른 아키텍처에서는 npm 설치로 우회하지 않고 오류를 냅니다.
+실행 파일은 `/usr/local/lib/code-server-4.100.0/bin/code-server`이고
+`/usr/local/bin/code-server` 심볼릭 링크로 기존 `PATH` 조회를 유지합니다.
 터미널과 같은 `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM` 환경을
 재사용하며 ANA 서버의 비밀 환경 변수는 편집기에 전달하지 않습니다.
+
+### 설치 오류 진단과 검증 근거 (2026-12-23 UTC)
+
+- 확인한 [4.100.0 소스 리비전](https://github.com/coder/code-server/tree/d0e20d514d247470f110d48573d15604b141b81b)은
+  `d0e20d514d247470f110d48573d15604b141b81b`입니다.
+  [npm tarball](https://registry.npmjs.org/code-server/-/code-server-4.100.0.tgz)을
+  [레지스트리 메타데이터](https://registry.npmjs.org/code-server/4.100.0)의 SHA-512 SRI
+  `sha512-7D5nTg9XsLUpO49leS0EfnwQvin5bQ6s/aUQFCPncA5a9WMhc2K+NR/gFbd9g84v72UNj57Wcd557IlEnFenSg==`와
+  대조했습니다. 실제 tarball의 `postinstall.sh`는 권한 검사 후 `lib/vscode`,
+  `lib/vscode/extensions`에서 각각 `npm install --unsafe-perm --omit=dev`를 실행합니다.
+  tarball에는 lockfile이 없고 VS Code 의존성에 버전 범위가 포함되어 있습니다.
+- 보고된 `TAR_ENTRY_ERROR ENOENT`와 마지막 `node-abi` 디렉터리 오류는 이 중첩
+  npm 설치의 파일 추출/설치 단계 실패입니다. 해당 스크립트에 성공/실패 npm 스텁을
+  넣은 격리 실행으로 작업 경로·인자와 실패 시 일반 네이티브 의존성 안내가 출력됨을
+  확인했습니다. 이 안내와 deprecated 경고만으로 컴파일러 누락을 단정할 수 없습니다.
+  원래 빌드의 전체 npm debug 로그가 없어 최초 디렉터리 소실 원인(경쟁, 파일시스템 등)은
+  확정하지 않았습니다. 이번 수정은 중첩 npm 해석·추출·컴파일 자체를 없앱니다.
+- [당시 npm 요구 사항](https://github.com/coder/code-server/blob/d0e20d514d247470f110d48573d15604b141b81b/docs/npm.md)은
+  Node 20을 사용합니다. 요청된 [현재 npm 문서](https://github.com/coder/code-server/blob/main/docs/npm.md)도
+  확인했으며, 조사 당시 리비전은
+  [751866207549b7ba49ae5a9145fb56ae07bf2ea7](https://github.com/coder/code-server/blob/751866207549b7ba49ae5a9145fb56ae07bf2ea7/docs/npm.md)입니다.
+  현재 문서의 Node 24 요구 사항을 이 고정 버전에 적용하지 않았습니다.
+- 두 공식 Linux tarball을 HTTPS로 받아 계산한 SHA-256을
+  `apps/server/install-code-server.sh`에 고정했습니다. 릴리스 자산 목록에 별도 체크섬이나
+  서명 파일이 없고 GitHub API의 `digest`도 `null`이므로 게시자가 서명한 체크섬으로
+  검증했다는 의미는 아닙니다. 다운로드 후 해시가 다르면 압축 해제 전에 실패합니다.
+- [당시 standalone 안내](https://github.com/coder/code-server/blob/d0e20d514d247470f110d48573d15604b141b81b/docs/install.md#standalone-releases)는
+  번들 Node/모듈과 GLIBC 2.28·GLIBCXX 3.4.21 이상을 명시합니다. 실제 두 tarball의 ELF
+  버전 문자열 검사는 최대 GLIBC 2.28·GLIBCXX **3.4.22**를 확인했습니다.
+  Node와 주요 네이티브 모듈의 ELF 아키텍처도 각 대상과 일치합니다.
+  검증 환경은 GLIBC 2.41·GLIBCXX 3.4.33이며 실제 이미지 빌드는 실행하지 않았습니다.
+- 비특권 사용자 임시 prefix 설치에서 해시·심볼릭 링크·4.100.0 버전 확인,
+  번들 Node 20.19.0 실행, node-pty/spdlog/watcher 로드와 PTY 셸 출력을 확인했습니다.
+  같은 CLI 인자로 임시 loopback 편집기를 띄워 healthz, 로그인 리다이렉트, 비밀번호 POST,
+  인증 후 workbench HTML을 확인하고 프로세스 그룹을 회수했습니다. arm64는 아티팩트
+  정적 검사만 했으며 실제 실행하지 않았습니다. 브라우저 확장 설치와 Docker 빌드는 미검증입니다.
 
 상태 디렉터리는 `ANA_STATE_DIR` (기본 `~/.ana`)입니다.
 
