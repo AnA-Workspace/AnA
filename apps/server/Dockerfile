@@ -6,7 +6,10 @@ FROM python:3.13-slim
 # image rebuild.
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git docker-cli unzip zip xz-utils chromium \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get install -y --no-install-recommends nodejs build-essential pkg-config python3 \
+    # code-server 4.100.0 uses Node 20; newer releases require newer Node.
+    # Native VS Code modules compile during npm's postinstall.
+    && npm install -g code-server@4.100.0 \
     # Tested fallback versions. The cli-updater service checks Codex and
     # OpenCode for new stable releases and switches the shared binaries only
     # after their required command-line flags pass a smoke check.
