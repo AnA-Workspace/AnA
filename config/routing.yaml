@@ -24,6 +24,11 @@
 # Basic auto routing still reads the rules in their listed order.
 tiers: [Low, Medium, High, Extra, Max]
 
+# A delegated task may name a worker profile, which starts at that profile's own
+# tier (packages/orchestrator/profiles.py). Override it here with a tier above.
+# profiles:
+#   explorer: Medium
+
 lead:
   - agent: codex
     model: gpt-6-astra

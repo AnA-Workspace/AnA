@@ -39,6 +39,7 @@ from packages.orchestrator.workspaces import (
     list_branches,
     rename_workspace,
 )
+from packages.orchestrator.profiles import parse_profile
 from packages.orchestrator.settings import yolo as yolo_mode
 from packages.orchestrator.schedules import (
     CronError,
@@ -156,6 +157,7 @@ class DelegateRequest(BaseModel):
     name: str = ""
     branch: str = ""
     tier: str = ""
+    profile: str = ""
 
 
 @router.post("/gate/delegate")
@@ -172,12 +174,16 @@ async def gate_delegate(
     if not body.task_id and (not body.title.strip() or not body.prompt.strip()):
         raise HTTPException(status_code=422, detail="title and prompt are required")
     tier = body.tier.strip()
-    if body.goal_id or body.needs or body.priority or body.workspace_id:
+    try:
+        profile = parse_profile(body.profile)
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+    if body.goal_id or body.needs or body.priority or body.workspace_id or profile:
         return await session.delegate_worker(
             body.title.strip()[:120], body.prompt.strip(), body.task_id.strip(),
             body.name.strip(), body.branch.strip(), tier, verify=body.verify.strip(),
             goal_id=body.goal_id, needs=body.needs, priority=body.priority,
-            workspace_id=body.workspace_id,
+            workspace_id=body.workspace_id, **({"profile": profile} if profile else {}),
         )
     if body.verify.strip():
         return await session.delegate_worker(
