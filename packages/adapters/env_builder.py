@@ -1,5 +1,7 @@
 import os
 
+READ_ONLY_API_KEY_ENV = "ANA_READ_ONLY_OPENAI_API_KEY"
+
 
 class EnvBuilder:
     """Builds the environment injected into a Claude Code CLI subprocess,
@@ -63,6 +65,7 @@ def _without_inherited_gate(env: dict[str, str]) -> dict[str, str]:
     environment. Same reasoning as the DATABASE_URL strip above."""
     env.pop("ANA_GATE_TOKEN", None)
     env.pop("ANA_GATE_URL", None)
+    env.pop(READ_ONLY_API_KEY_ENV, None)
     return env
 
 

@@ -162,7 +162,7 @@ class ProjectCoordinator:
         return "[PROJECT STATE]\n" + json.dumps(snapshot, ensure_ascii=False)
 
     async def add_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify="",
-                       profile="", tier="", tier_source=""):
+                       profile="", tier="", tier_source="", read_only=False):
         await self.load()
         goal = self.state["goals"].get(goal_id)
         if goal is None or goal["status"] != "active":
@@ -196,6 +196,8 @@ class ProjectCoordinator:
             self.state["tasks"][task_id]["run"] = 1 + max((t.get("run", 0) for t in previous), default=0)
         if verify:
             self.state["tasks"][task_id]["verify"] = verify
+        if read_only:
+            self.state["tasks"][task_id]["read_only"] = True
         self.state["tasks"][task_id].update({key: value for key, value in (
             ("profile", profile), ("tier", tier), ("tier_source", tier_source),
         ) if value})
@@ -213,10 +215,18 @@ class ProjectCoordinator:
         task = self.state["tasks"][task_id]
         if task["status"] == "cancelled":
             result = {**result, "status": "cancelled"}
+        elif task.get("read_only") and result["status"] == "done":
+            dependencies = result.get("dependency_revisions", {})
+            current = self.state["tasks"]
+            if any(current[need]["revision"] != dependencies.get(need) or
+                   current[need]["status"] not in ("done", "integrated") for need in task["needs"]):
+                result = {**result, "status": "error", "error": "조사 중 선행 작업 결과가 변경되었습니다."}
+            else:
+                result = {**result, "status": "integrated"}
         task.update({key: result[key] for key in (
             "status", "workspace_id", "workspace_path", "branch", "commit", "base_commit",
             "worker_base_commit", "execution", "verification", "preparation", "error",
-            "route",
+            "route", "read_only_head", "dependency_revisions",
         ) if key in result})
         if result.get("revision", task["revision"]) != task["revision"]:
             task["status"] = "superseded"
@@ -328,6 +338,8 @@ class ProjectCoordinator:
                 instruction = self.clean(arguments.get("instruction", "")).strip()
                 if not instruction:
                     raise ValueError("변경할 요구사항이 필요합니다.")
+                if task.get("read_only") and arguments.get("verify"):
+                    raise ValueError("읽기 전용 작업에는 실행 명령(verify)을 지정할 수 없습니다.")
                 control = self.controls[task_id]
                 control.update(instruction)
                 if arguments.get("verify"):

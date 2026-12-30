@@ -5,7 +5,7 @@ import sys
 import urllib.request
 
 from packages.orchestrator.branch_names import conventional_problem
-from packages.orchestrator.profiles import PROFILES, parse_profile
+from packages.orchestrator.profiles import PROFILES, parse_profile, validate_read_only
 
 TOOL_NAME = "run_task"
 TOOL = {
@@ -24,8 +24,9 @@ TOOL = {
             "title": {"type": "string", "description": "Short task title in Korean"},
             "prompt": {"type": "string", "description": "Self-contained worker instruction"},
             "name": {"type": "string", "description": "Optional human-readable name for the persistent task branch; defaults to title"},
-            "branch": {"type": "string", "description": "Required for a new task (not when resuming with workspace_id or task_id). The exact Git branch name you choose from the request, in type/kebab-case with meaningful English words, e.g. feat/config-ui-improve or fix/docs-bugs (types: feat, fix, docs, refactor, test, chore, hotfix, release; lowercase a-z0-9 and hyphens, one slash, at most 60 chars). An invalid name is rejected before any work starts, and an existing name is rejected"},
+            "branch": {"type": "string", "description": "Required for a new task unless read_only is true. Omit when resuming with workspace_id or polling with task_id. The exact Git branch name you choose from the request, in type/kebab-case with meaningful English words, e.g. feat/config-ui-improve or fix/docs-bugs (types: feat, fix, docs, refactor, test, chore, hotfix, release; lowercase a-z0-9 and hyphens, one slash, at most 60 chars). An invalid name is rejected before any work starts, and an existing name is rejected"},
             "verify": {"type": "string", "description": "Executable acceptance check, run by ANA before completion"},
+            "read_only": {"type": "boolean", "description": "Start a branchless explorer, researcher or reviewer with committed Git reads only. Omit branch, workspace_id and verify. Requires a Codex route with an OpenAI API model and a server read-only API key. Success is recorded as integrated automatically. Poll with task_id alone."},
             "profile": {
                 "type": "string", "enum": list(PROFILES),
                 "description": "Specialist role for the worker, chosen by the task's main work: "
@@ -115,13 +116,18 @@ def _call(arguments: dict) -> dict:
     name = str(arguments.get("name") or "").strip()
     branch = str(arguments.get("branch") or "").strip()
     tier = str(arguments.get("tier") or "").strip()
+    read_only = arguments.get("read_only", False)
+    workspace_id = str(arguments.get("workspace_id") or "").strip()
+    verify = str(arguments.get("verify") or "").strip()
     try:
         profile = parse_profile(arguments.get("profile"))
+        validate_read_only(read_only, profile, branch=branch, workspace_id=workspace_id,
+                           verify=verify, task_id=task_id)
     except ValueError as exc:
         return {"content": [{"type": "text", "text": f"nothing was started. {exc}"}], "isError": True}
     if not task_id and (not title or not prompt):
         return {"content": [{"type": "text", "text": "title and prompt, or task_id, are required"}], "isError": True}
-    if not task_id and not str(arguments.get("workspace_id") or "").strip():
+    if not read_only and not task_id and not workspace_id:
         problem = conventional_problem(branch)
         if problem:
             return {"content": [{"type": "text", "text": (
@@ -135,6 +141,7 @@ def _call(arguments: dict) -> dict:
                          **({"verify": str(arguments["verify"])} if arguments.get("verify") else {}),
                          **({"tier": tier} if tier else {}),
                          **({"profile": profile} if profile else {}),
+                         **({"read_only": True} if read_only else {}),
                          **{key: arguments[key] for key in ("goal_id", "needs", "priority", "workspace_id") if key in arguments}}).encode("utf-8"),
         headers={
             "content-type": "application/json",

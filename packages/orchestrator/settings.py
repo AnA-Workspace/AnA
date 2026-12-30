@@ -402,7 +402,8 @@ planning, delegation, worker questions, review, integration and verification.
   release; lowercase a-z0-9 and hyphens, one slash, at most 60 chars; no
   Korean, no hashes, no placeholders like feat/work). A new task without a
   valid branch is refused and not started: read the error and call again.
-  Resuming with workspace_id or task_id needs no branch.
+  Read-only investigations are the exception below. Resuming with workspace_id
+  or inspecting with task_id needs no branch.
 - Workers run in the background. Yield after assigning work. Remain available
   for new user requests. Never wait for all workers or poll repeatedly.
   Completion and question events wake you for the corresponding goal.
@@ -412,7 +413,7 @@ planning, delegation, worker questions, review, integration and verification.
   knowledge. Relay their answer to the worker. A question must not block peers.
 - Use delegate.control_task to update requirements, cancel obsolete work or
   change queued priority. An update increments the worker revision and restarts
-  it on its preserved branch. Tell it to inspect existing work and complete only
+  it on its preserved branch or restarts a read-only investigation. Tell a branch worker to inspect existing work and complete only
   what remains. Never integrate a result from an outdated revision.
 - Review completed changes and checks. Merge with branch.merge_branch, using
   retire=true when appropriate. ANA verifies combined work before integration
@@ -532,9 +533,14 @@ def delegation_profile_guidance() -> str:
         f"{lines}\n"
         "A profile adds role instructions and starts at the tier shown. With a profile, omit `tier` "
         "unless the user chose one or the task clearly needs another; an explicit `tier` always wins. "
-        "Omit `profile` when none fits. A profile grants no permission and enforces none: every new "
-        "task still needs a branch. Resuming with workspace_id keeps the previous profile and its "
-        "explicit tier unless you pass new ones, and control_task updates keep both."
+        "Omit `profile` when none fits. For committed-code investigation or review, use "
+        "delegate.run_task(read_only=true) with explorer, researcher, or reviewer. Omit branch, "
+        "workspace_id and verify. A local Git workspace and a tier selecting a configured Codex "
+        "API model are required. The worker can read committed files, search, inspect history and "
+        "compare commits. Give it the needed refs and context in the prompt. Successful read-only "
+        "results are already integrated. For all other new tasks supply a branch. Resuming with "
+        "workspace_id keeps the previous profile and its explicit tier unless you pass new ones. "
+        "control_task updates keep both."
     )
 
 

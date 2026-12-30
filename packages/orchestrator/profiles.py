@@ -101,6 +101,18 @@ PROFILES = {
     ),
 }
 
+READ_ONLY_PROFILES = ("explorer", "researcher", "reviewer")
+
+
+def validate_read_only(read_only, profile, *, branch="", workspace_id="", verify="", task_id=""):
+    if type(read_only) is not bool:
+        raise ValueError("read_only는 true 또는 false여야 합니다.")
+    if read_only:
+        if profile not in READ_ONLY_PROFILES:
+            raise ValueError("읽기 전용 작업에는 explorer, researcher 또는 reviewer 프로필이 필요합니다.")
+        if branch or workspace_id or verify or task_id:
+            raise ValueError("읽기 전용 작업에는 branch, workspace_id, verify 또는 task_id를 지정할 수 없습니다.")
+
 
 def parse_profile(value) -> str:
     """The profile id for `value`, or "" when none was given."""

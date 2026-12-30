@@ -11,7 +11,7 @@ import os
 import time
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from apps.server.app.workspace_merge import merge_workspace
@@ -158,6 +158,7 @@ class DelegateRequest(BaseModel):
     branch: str = ""
     tier: str = ""
     profile: str = ""
+    read_only: StrictBool = False
 
 
 @router.post("/gate/delegate")
@@ -178,12 +179,15 @@ async def gate_delegate(
         profile = parse_profile(body.profile)
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
-    if body.goal_id or body.needs or body.priority or body.workspace_id or profile:
+    if body.read_only and session.role != LEAD:
+        raise HTTPException(status_code=403, detail="읽기 전용 작업은 리드만 위임할 수 있습니다.")
+    if body.goal_id or body.needs or body.priority or body.workspace_id or profile or body.read_only:
         return await session.delegate_worker(
             body.title.strip()[:120], body.prompt.strip(), body.task_id.strip(),
             body.name.strip(), body.branch.strip(), tier, verify=body.verify.strip(),
             goal_id=body.goal_id, needs=body.needs, priority=body.priority,
             workspace_id=body.workspace_id, **({"profile": profile} if profile else {}),
+            **({"read_only": True} if body.read_only else {}),
         )
     if body.verify.strip():
         return await session.delegate_worker(
