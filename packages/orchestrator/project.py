@@ -56,6 +56,8 @@ class ProjectCoordinator:
         self.lock = asyncio.Lock()
         self.controls: dict[str, WorkerControl] = {}
         self.answers: dict[str, asyncio.Future] = {}
+        # The latest status request per goal; an older one still checking must yield.
+        self.status_requests: dict[str, object] = {}
         self.manager = None
 
     async def load(self):
@@ -157,7 +159,7 @@ class ProjectCoordinator:
         snapshot = {
             "current_goal": self.current_goal,
             # Outside the goal budget: a long request must not hide what is unmet.
-            **({"acceptance": acceptance.report(self.state, current)} if current.get("acceptance") else {}),
+            **({"acceptance": acceptance.report(self.state, current, self.clean)} if current.get("acceptance") else {}),
             "goals": _bounded_entries([self._goal_summary(goal) for goal in goals], 6000),
             "tasks": _bounded_entries(tasks, 10000),
             "questions": _bounded_entries(questions, 4000),
@@ -169,9 +171,10 @@ class ProjectCoordinator:
     def _goal_summary(self, goal):
         summary = {key: value for key, value in goal.items() if key not in ("acceptance", "acceptance_check")}
         if "verification" in goal:
-            summary["verification"] = {key: value for key, value in goal["verification"].items() if key != "output"}
+            summary["verification"] = {key: value for key, value in goal["verification"].items()
+                                       if key not in ("output", "tasks")}
         if goal.get("acceptance"):
-            report = acceptance.report(self.state, goal)
+            report = acceptance.report(self.state, goal, self.clean)
             summary["acceptance"] = {"met": report["met"], "total": report["total"]}
         return summary
 
@@ -265,7 +268,7 @@ class ProjectCoordinator:
                 if goal is None:
                     raise ValueError("알 수 없는 목표입니다.")
                 return {"status": "ok", "goal": {**goal, **(
-                    {"acceptance_check": acceptance.report(self.state, goal)} if goal.get("acceptance") else {})}}
+                    {"acceptance_check": acceptance.report(self.state, goal, self.clean)} if goal.get("acceptance") else {})}}
             return {"status": "ok", "context": self.context()}
         if action == "answer":
             question = self.state["questions"].get(arguments.get("question_id"))
@@ -381,16 +384,19 @@ class ProjectCoordinator:
             goal["status"] = "active"
             status = arguments.get("status") or "active"
 
+        request = object()
+        if arguments.get("status") or status == "done":
+            self.status_requests[goal["id"]] = request
         if status == "done":
             try:
                 await self._check_goal(goal)
             except ValueError:
-                if goal["status"] == "done":
+                if goal["status"] == "done" and self.status_requests[goal["id"]] is request:
                     goal["status"] = "active"
                 await self.save()
                 raise
             if items:
-                goal["acceptance_check"] = acceptance.report(self.state, goal)
+                goal["acceptance_check"] = acceptance.report(self.state, goal, self.clean)
             for linked in self.state["goals"].values():
                 if linked.get("linked_to") == goal["id"]:
                     linked["status"] = "done"
@@ -401,21 +407,30 @@ class ProjectCoordinator:
     async def _check_goal(self, goal):
         """Raises unless the goal may finish. Runs only the goal's own verify command."""
         goal.pop("acceptance_check", None)
-        unmet = acceptance.blockers(self.state, goal) + acceptance.unmet_items(self.state, goal, skip_verify=True)
+        unmet = acceptance.blockers(self.state, goal) + acceptance.unmet_items(
+            self.state, goal, self.clean, skip_verify=True)
         if unmet:
             raise acceptance.GoalIncomplete(unmet)
         if goal.get("verify"):
             from packages.orchestrator.verification import verify
-            command, revision = goal["verify"], goal["revision"]
-            checked = await verify(command, self.workspace_dir)
-            if (goal["verify"], goal["revision"]) != (command, revision):
-                raise ValueError("검증 중 목표가 변경되었습니다. 최신 상태를 확인한 뒤 다시 완료하세요.")
-            goal["verification"] = {**checked.as_dict(), "revision": revision}
+
+            def inputs():
+                return (goal["verify"], goal["revision"], goal["status"],
+                        acceptance.task_snapshot(self.state, goal), self.status_requests[goal["id"]])
+
+            before = inputs()
+            checked = await verify(goal["verify"], self.workspace_dir)
+            if inputs() != before:
+                raise acceptance.GoalIncomplete([{
+                    "id": "", "code": "changed_during_check",
+                    "reason": "검증 중 목표나 작업이 변경되었습니다. 최신 상태를 확인한 뒤 다시 완료하세요."}])
+            goal["verification"] = {**checked.as_dict(), "revision": goal["revision"],
+                                    "tasks": acceptance.task_snapshot(self.state, goal)}
             if not checked.ran or not checked.passed:
                 raise acceptance.GoalIncomplete([{
                     "id": "", "code": "verification_failed",
                     "reason": f"목표 완료 검증에 실패했습니다. {checked.reason}".strip()}])
-        # Workers, questions and evidence may have moved while the check ran.
-        unmet = acceptance.blockers(self.state, goal) + acceptance.unmet_items(self.state, goal)
+        # Questions and evidence may have moved while the check ran.
+        unmet = acceptance.blockers(self.state, goal) + acceptance.unmet_items(self.state, goal, self.clean)
         if unmet:
             raise acceptance.GoalIncomplete(unmet)

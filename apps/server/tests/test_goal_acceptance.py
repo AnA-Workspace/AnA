@@ -15,10 +15,10 @@ from packages.orchestrator.project import ProjectCoordinator
 TASKS = {"id": "work", "description": "작업 통합", "kind": "tasks"}
 VERIFY = {"id": "check", "description": "전체 검증", "kind": "verify"}
 MANUAL = {"id": "deploy", "description": "운영자 배포", "kind": "manual"}
-PASSED = {"ran": True, "passed": True}
+PASSED = verification.VerificationResult(ran=True, passed=True, command="true").as_dict()
 
 
-async def project(workspace_dir=""):
+async def project(workspace_dir="."):
     coordinator = ProjectCoordinator("project", None, AsyncMock(), workspace_dir=str(workspace_dir))
     await coordinator.prepare_turn("Build A", "goal-a", False)
     return coordinator
@@ -80,6 +80,8 @@ async def test_legacy_goal_may_finish_with_cancelled_task():
     ("integrated", {"verify": "true"}, "verification_missing"),
     ("integrated", {"verification": {"ran": True, "passed": False}}, "verification_failed"),
     ("integrated", {"verify": "true", "verification": {"ran": False, "passed": False}}, "verification_missing"),
+    ("integrated", {"verify": "true", "verification": {**PASSED, "ran": False}}, "verification_missing"),
+    ("integrated", {"verify": "pytest", "verification": PASSED}, "verification_missing"),
 ])
 async def test_required_task_without_good_evidence_blocks(status, fields, code):
     coordinator = await project()
@@ -108,6 +110,26 @@ async def test_resumed_task_replaces_superseded_one():
     await add(coordinator, "two", workspace_id="branch")
     assert coordinator.state["tasks"]["one"]["status"] == "superseded"
     await update(coordinator, status="done")
+    assert goal(coordinator)["status"] == "done"
+
+
+async def test_another_goals_result_does_not_replace_a_superseded_task():
+    coordinator = await project()
+    await add(coordinator, "one", workspace_id="branch")
+    await update(coordinator, acceptance=[{**TASKS, "task_ids": ["one"]}])
+    await coordinator.prepare_turn("Build B", "goal-b", False)
+    await coordinator.add_task("other", "other", "Implement", "goal-b", [], 0, workspace_id="branch")
+    coordinator.state["tasks"]["other"]["status"] = "integrated"
+    assert await refused(coordinator) == [("work", "task_superseded")]
+    await add(coordinator, "two", workspace_id="branch")
+    await update(coordinator, status="done")
+
+
+async def test_task_check_matches_the_stripped_and_masked_command():
+    coordinator = await project()
+    coordinator.clean = lambda text: text.replace("hunter2", "***")
+    await add(coordinator, "one", verify=" check hunter2\n", verification={**PASSED, "command": "check ***"})
+    await update(coordinator, acceptance=[TASKS], status="done")
     assert goal(coordinator)["status"] == "done"
 
 
@@ -204,22 +226,76 @@ async def test_retrying_the_same_values_keeps_the_revision():
     assert goal(coordinator)["revision"] == revision
 
 
-@pytest.mark.parametrize("during", ["goal", "task"])
-async def test_changes_during_the_check_prevent_completion(monkeypatch, during):
-    coordinator = await project()
-    await update(coordinator, verify="true", acceptance=[VERIFY])
-
+def check_with(monkeypatch, change):
     async def check(command, cwd):
-        if during == "goal":
-            await update(coordinator, criteria="Changed meanwhile")
-        else:
-            await add(coordinator, "late", "running")
+        await change()
         return verification.VerificationResult(ran=True, passed=True, command=command)
 
     monkeypatch.setattr(verification, "verify", check)
-    with pytest.raises(ValueError, match="변경되었습니다" if during == "goal" else "미통합"):
-        await update(coordinator, status="done")
+
+
+async def revise_and_integrate(coordinator, task_id):
+    task = coordinator.state["tasks"][task_id]
+    task["status"] = "running"
+    await coordinator.action("control", task_id=task_id, operation="update", instruction="New")
+    task["status"] = "integrated"
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: update(c, criteria="Changed meanwhile"),
+    lambda c: revise_and_integrate(c, "one"),
+    lambda c: add(c, "late", "running"),
+    lambda c: add(c, "late"),
+    lambda c: add(c, "two", workspace_id="branch"),
+])
+@pytest.mark.parametrize("items", [[], [VERIFY]])
+async def test_changes_during_the_check_prevent_completion(monkeypatch, change, items):
+    coordinator = await project()
+    await add(coordinator, "one", workspace_id="branch")
+    await update(coordinator, verify="true", acceptance=items)
+    check_with(monkeypatch, lambda: change(coordinator))
+    assert await refused(coordinator) == [("", "changed_during_check")]
     assert goal(coordinator)["status"] == "active"
+    assert "verification" not in goal(coordinator)
+
+
+@pytest.mark.parametrize("before", ["active", "blocked", "done"])
+async def test_block_during_the_check_is_kept(monkeypatch, before):
+    coordinator = await project()
+    await update(coordinator, verify="true", status=before)
+    goal(coordinator).pop("verification", None)
+    check_with(monkeypatch, lambda: update(coordinator, status="blocked"))
+    assert await refused(coordinator) == [("", "changed_during_check")]
+    assert goal(coordinator)["status"] == "blocked"
+    assert "verification" not in goal(coordinator)
+
+
+async def test_overtaken_completion_does_not_reopen_the_finished_goal(monkeypatch):
+    coordinator = await project()
+    await update(coordinator, verify="true", acceptance=[VERIFY])
+    nested = False
+
+    async def finish_first():
+        nonlocal nested
+        if not nested:
+            nested = True
+            await update(coordinator, status="done")
+
+    check_with(monkeypatch, finish_first)
+    with pytest.raises(GoalIncomplete):
+        await update(coordinator, status="done")
+    assert goal(coordinator)["status"] == "done"
+    assert goal(coordinator)["acceptance_check"]["unmet"] == []
+
+
+async def test_passing_check_is_stale_after_a_new_task():
+    coordinator = await project()
+    await update(coordinator, verify="true", acceptance=[VERIFY], status="done")
+    coordinator.state = json.loads(json.dumps(coordinator.state))
+    await update(coordinator, status="active")
+    assert snapshot(coordinator)["acceptance"]["unmet"] == []
+    await add(coordinator, "late")
+    assert snapshot(coordinator)["acceptance"]["unmet"][0]["code"] == "verification_missing"
 
 
 @pytest.mark.parametrize("arguments,message", [

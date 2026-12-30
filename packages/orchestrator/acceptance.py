@@ -73,6 +73,12 @@ def task_revisions(state, goal):
             if task["goal_id"] == goal["id"]}
 
 
+def task_snapshot(state, goal):
+    """What a goal check ran against. Lists, so it compares equal after a reload."""
+    return {task["id"]: [task["revision"], task["status"], task.get("commit", "")]
+            for task in state["tasks"].values() if task["goal_id"] == goal["id"]}
+
+
 def blockers(state, goal):
     """What stops any goal from finishing, with or without acceptance items."""
     found = []
@@ -85,28 +91,28 @@ def blockers(state, goal):
     return found
 
 
-def unmet_items(state, goal, *, skip_verify=False):
+def unmet_items(state, goal, clean, *, skip_verify=False):
     found = []
     for item in goal.get("acceptance", []):
         if item["revision"] != goal["revision"]:
             found.append(_unmet(item["id"], "definition_stale",
                                 "목표가 변경되었습니다. 완료 조건을 검토해 acceptance로 다시 제출하세요."))
         elif item["kind"] == "tasks":
-            found.extend(_check_tasks(state, goal, item))
+            found.extend(_check_tasks(state, goal, item, clean))
         elif item["kind"] == "manual":
             found.extend(_check_manual(state, goal, item))
         elif not skip_verify:
-            found.extend(_check_verify(goal, item))
+            found.extend(_check_verify(state, goal, item))
     return found
 
 
-def report(state, goal):
+def report(state, goal, clean):
     """Machine-readable progress for project_state."""
     if goal["status"] == "done" and "acceptance_check" in goal:
         # Later work may supersede this goal's tasks; that does not undo it.
         return goal["acceptance_check"]
     items = goal.get("acceptance", [])
-    unmet = unmet_items(state, goal)
+    unmet = unmet_items(state, goal, clean)
     return {"revision": goal["revision"], "total": len(items), "met": len(items) - len(unmet),
             "unmet": blockers(state, goal) + unmet}
 
@@ -116,14 +122,23 @@ def _unmet(item_id, code, reason, **extra):
 
 
 def _current_task(state, task):
-    """The task that took over a superseded one's branch, if there is one."""
+    """The task of the same goal that took over a superseded one's branch, if any.
+
+    Another goal may resume the branch too, but its result proves nothing here."""
     if task["status"] != "superseded" or not task.get("workspace_id"):
         return task
     return next((other for other in state["tasks"].values()
-                 if other.get("workspace_id") == task["workspace_id"] and other["status"] != "superseded"), task)
+                 if other.get("workspace_id") == task["workspace_id"] and other["goal_id"] == task["goal_id"]
+                 and other["status"] != "superseded"), task)
 
 
-def _check_tasks(state, goal, item):
+def _passed(task, checked, clean):
+    # Workers record the command stripped and masked; the task keeps it as given.
+    return (checked.get("ran") and checked.get("passed")
+            and clean(checked.get("command") or "") == clean(task["verify"].strip()))
+
+
+def _check_tasks(state, goal, item, clean):
     """At most one entry per item, so the report stays small."""
     task_ids = item.get("task_ids") or list(task_revisions(state, goal))
     if not task_ids:
@@ -139,8 +154,8 @@ def _check_tasks(state, goal, item):
             code, reason = "task_not_integrated", f"작업이 아직 통합되지 않았습니다 (상태: {task['status']})."
         elif checked.get("ran") and not checked.get("passed"):
             code, reason = "verification_failed", "작업 검증에 실패했습니다."
-        elif task.get("verify") and not checked.get("passed"):
-            code, reason = "verification_missing", "작업 검증을 통과한 기록이 없습니다."
+        elif (task.get("verify") or "").strip() and not _passed(task, checked, clean):
+            code, reason = "verification_missing", "현재 작업 검증 명령을 통과한 기록이 없습니다."
         else:
             continue
         return [_unmet(item["id"], code, reason, task_id=task["id"])]
@@ -156,12 +171,13 @@ def _check_manual(state, goal, item):
     return []
 
 
-def _check_verify(goal, item):
+def _check_verify(state, goal, item):
     command = (goal.get("verify") or "").strip()
     checked = goal.get("verification") or {}
     if not command:
         code, reason = "verify_not_configured", "목표 검증 명령(verify)이 설정되지 않았습니다."
-    elif checked.get("command") != command or checked.get("revision") != goal["revision"]:
+    elif (checked.get("command") != command or checked.get("revision") != goal["revision"]
+          or checked.get("tasks") != task_snapshot(state, goal)):
         code, reason = "verification_missing", "현재 목표의 검증 기록이 없습니다. 완료 요청 시 실행됩니다."
     elif not checked.get("ran") or not checked.get("passed"):
         code, reason = "verification_failed", "목표 완료 검증에 실패했습니다."
