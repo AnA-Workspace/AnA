@@ -5,6 +5,7 @@ import base64
 import contextlib
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -17,9 +18,10 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, StrictBool, UUID4
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, UUID4
 
 from apps.server.app.workspace_files import _git_status_cache
 from packages.orchestrator.workspaces import get_workspace
@@ -38,6 +40,7 @@ DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 ACTIVE = "이 작업 공간에서 다른 작업이 진행 중입니다."
 OMISSIONS = "Git 무시 파일, 비밀 파일, 바이너리, 링크 및 크기 제한을 넘는 파일은 복원 대상에서 제외됩니다."
 ABSENCE_REQUIRED = "턴 전에 파일이 없었는지 확인할 수 없어 복원할 수 없습니다."
+INVALID_SELECTION = "복원 선택이 유효하지 않습니다. 미리보기를 다시 확인하세요."
 
 
 class CheckpointError(Exception):
@@ -57,27 +60,101 @@ class FileChange:
     before: dict | None
     after: dict | None
 
-    def preview(self, budget: int) -> dict:
-        item = {"path": self.path, "action": self.action, "diff": "", "truncated": True}
-        if budget <= 0:
-            return item
-        before = _contents(self.before).decode().splitlines(keepends=True)
-        after = _contents(self.after).decode().splitlines(keepends=True)
-        if len(before) + len(after) > MAX_DIFF_LINES:
-            return item
-        lines = []
-        for line in difflib.unified_diff(after, before, "복원 전", "복원 후"):
-            budget -= len(line.encode())
-            if budget < 0:
-                break
-            lines.append(line)
-        return {**item, "diff": "".join(lines), "truncated": budget < 0}
-
     @property
     def action(self) -> str:
         if self.before is None:
             return "delete"
         return "create" if self.after is None else "modify"
+
+
+def _diff_range(start: int, stop: int) -> str:
+    if stop == start + 1:
+        return str(stop)
+    return f"{start + (stop > start)},{stop - start}"
+
+
+def _diff_lines(prefix: str, lines: list[bytes]) -> str:
+    return "".join(
+        prefix + line.decode().replace("\r", "␍")
+        + ("" if line.endswith(b"\n") else "\n\\ 줄 끝에 개행 없음\n")
+        for line in lines
+    )
+
+
+def _selection_plans(scope: Scope, turn: str, changes: list[FileChange]):
+    """Use the same bounded plan for preview and restore. Opcodes run after → before."""
+    budget = MAX_PREVIEW_BYTES
+    for change in changes:
+        key = json.dumps(["v1", scope.workspace, scope.thread, str(scope.root), turn, vars(change)], sort_keys=True)
+        file_id = hashlib.sha256(key.encode()).hexdigest()
+        metadata = change.action == "modify" and (
+            change.before["stamp"][2] != change.after["stamp"][2] or change.before["gid"] != change.after["gid"]
+        )
+        item = {"path": change.path, "action": change.action, "id": file_id, "metadata": metadata,
+                "diff": "", "truncated": True, "hunks": []}
+        # Split only on LF so applying an opcode preserves the exact stored bytes.
+        after = io.BytesIO(_contents(change.after)).readlines()
+        before = io.BytesIO(_contents(change.before)).readlines()
+        edits = {}
+        if budget > 0 and len(after) + len(before) <= MAX_DIFF_LINES:
+            parts = []
+            item["truncated"] = False
+            growth = 0
+            for group in difflib.SequenceMatcher(None, after, before).get_grouped_opcodes():
+                _, start, _, old_start, _ = group[0]
+                _, _, end, _, old_end = group[-1]
+                patch = f"@@ -{_diff_range(start, end)} +{_diff_range(old_start, old_end)} @@\n"
+                replacements = []
+                for tag, i, j, a, b in group:
+                    if tag == "equal":
+                        patch += _diff_lines(" ", after[i:j])
+                    else:
+                        patch += _diff_lines("-", after[i:j]) + _diff_lines("+", before[a:b])
+                        replacements.append((i, j, before[a:b]))
+                size = len(patch.encode()) + (0 if parts else len("--- 복원 전\n+++ 복원 후\n".encode()))
+                if size > budget:
+                    item["truncated"] = True
+                    break
+                budget -= size
+                parts.append(patch)
+                hunk_id = hashlib.sha256(f"{file_id}:{group}".encode()).hexdigest()
+                edits[hunk_id] = replacements
+                item["hunks"].append({"id": hunk_id, "line": start + 1, "diff": patch})
+                growth += max(0, sum(sum(map(len, lines)) - sum(map(len, after[i:j]))
+                                     for i, j, lines in replacements))
+            if parts:
+                item["diff"] = "--- 복원 전\n+++ 복원 후\n" + "".join(parts)
+            if (
+                change.action != "modify" or metadata or item["truncated"]
+                or change.after["stamp"][3] + growth > MAX_FILE_BYTES
+            ):
+                edits.clear()
+                item["hunks"] = []
+        yield change, item, after, edits
+
+
+def _selected_changes(scope: Scope, turn: str, changes: list[FileChange], undo: list[str]) -> list[FileChange]:
+    pending = set(undo)
+    if not pending or len(pending) != len(undo):
+        raise CheckpointError(INVALID_SELECTION)
+    selected = []
+    for change, item, after, edits in _selection_plans(scope, turn, changes):
+        hunks = pending.intersection(edits)
+        if item["id"] in pending:
+            if hunks:
+                raise CheckpointError(INVALID_SELECTION)
+            pending.remove(item["id"])
+            selected.append(change)
+        elif hunks:
+            pending.difference_update(hunks)
+            replacements = sorted(edit for hunk in hunks for edit in edits[hunk])
+            for start, end, lines in reversed(replacements):
+                after[start:end] = lines
+            desired = {**change.after, "data": base64.b64encode(b"".join(after)).decode("ascii")}
+            selected.append(FileChange(change.path, desired, change.after))
+    if pending:
+        raise CheckpointError(INVALID_SELECTION)
+    return selected
 
 
 def _git(root: Path, *args: str, data: bytes | None = None, codes=(0,)) -> bytes:
@@ -357,21 +434,29 @@ def diff(before: dict, after: dict) -> list[FileChange]:
 
 
 @contextlib.contextmanager
-def preflight(scope: Scope, changes: list[FileChange], identity: list):
+def preflight(scope: Scope, changes: list[FileChange], identity: list, *, conflicts: dict[str, str] | None = None):
     """Validate all target paths before exposing a writable worktree descriptor."""
     root_identity, git_state = identity[:2]
-    if identity[2:] != ["namespace-v1"] and any(change.before is None for change in changes):
-        raise CheckpointError(ABSENCE_REQUIRED)
-    if git_state != _git_state(scope.root)[0] or _ignored(scope.root, [change.path for change in changes]):
+    if git_state != _git_state(scope.root)[0]:
         raise CheckpointError("Git 상태 또는 무시 규칙이 바뀌었습니다. 복원할 수 없습니다.")
+    ignored = _ignored(scope.root, [change.path for change in changes])
     root_fd = os.open(scope.root, DIR_FLAGS)
     try:
         info = os.fstat(root_fd)
         if [info.st_dev, info.st_ino] != root_identity:
             raise CheckpointError("작업 트리가 바뀌었습니다. 복원할 수 없습니다.")
         for change in changes:
-            if _sensitive(change.path) or _entry(root_fd, change.path) != change.after:
-                raise CheckpointError(f"이후 변경과 충돌합니다. 복원할 수 없습니다. ({change.path})")
+            try:
+                if identity[2:] != ["namespace-v1"] and change.before is None:
+                    raise CheckpointError(ABSENCE_REQUIRED)
+                if change.path in ignored:
+                    raise CheckpointError("무시 규칙이 바뀌었습니다. 복원할 수 없습니다.")
+                if _sensitive(change.path) or _entry(root_fd, change.path) != change.after:
+                    raise CheckpointError(f"이후 변경과 충돌합니다. 복원할 수 없습니다. ({change.path})")
+            except (OSError, CheckpointError) as exc:
+                if conflicts is None:
+                    raise
+                conflicts[change.path] = _reason(exc)
         yield root_fd
     finally:
         os.close(root_fd)
@@ -495,21 +580,20 @@ class MessageCheckpoints:
         if status == "restored":
             reason = "이미 복원한 체크포인트입니다."
         changes = [FileChange(**entry) for entry in json.loads(encoded_changes)] if status == "ready" else []
+        conflicts: dict[str, str] = {}
         if changes:
             try:
-                with preflight(scope, changes, json.loads(identity)):
+                with preflight(scope, changes, json.loads(identity), conflicts=conflicts):
                     pass
             except (CheckpointError, OSError, subprocess.SubprocessError) as exc:
                 status, reason, changes = "conflict", _reason(exc), []
-        items = []
-        budget = MAX_PREVIEW_BYTES
-        for change in changes:
-            item = change.preview(budget)
-            budget -= len(item["diff"].encode())
-            items.append(item)
+        if conflicts:
+            status, reason = "conflict", next(iter(conflicts.values()))
+        items = [{**item, "conflict": conflicts.get(change.path, "")}
+                 for change, item, _, _ in _selection_plans(scope, turn, changes)]
         return {"status": status, "reason": reason, "omissions": OMISSIONS, "changes": items}
 
-    def restore(self, scope: Scope, turn: str) -> int:
+    def restore(self, scope: Scope, turn: str, undo: list[str] | None = None) -> int:
         with self._db(scope) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = self._row(conn, scope, turn)
@@ -521,11 +605,14 @@ class MessageCheckpoints:
             ).fetchone():
                 raise CheckpointError("이 작업 공간에서 진행 중이거나 확인해야 할 복원이 있습니다.")
             changes = [FileChange(**entry) for entry in json.loads(row[3])]
+            if undo is not None:
+                changes = _selected_changes(scope, turn, changes, undo)
             if not changes:
                 raise CheckpointError("복원할 파일 변경이 없습니다.")
             with preflight(scope, changes, json.loads(row[4])) as root_fd:
-                conn.execute("UPDATE checkpoints SET status='applying' WHERE id=?", (turn,))
-                conn.commit()  # Retain both versions even if the process stops mid-restore.
+                conn.execute("UPDATE checkpoints SET status='applying', changes=? WHERE id=?",
+                             (json.dumps([vars(change) for change in changes]), turn))
+                conn.commit()  # Retain the actual restore targets even if interrupted.
                 try:
                     for change in changes:
                         _apply(root_fd, turn, change)
@@ -619,7 +706,12 @@ async def preview_checkpoint(request: Request, response: Response, thread_id: st
 
 
 class RestoreConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     confirmed: StrictBool
+    undo: list[Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]] = Field(
+        default_factory=list, min_length=1, max_length=MAX_PATHS + MAX_PREVIEW_BYTES // 16,
+    )
 
 
 @router.post("/{turn}/restore")
@@ -643,7 +735,7 @@ async def restore_checkpoint(request: Request, thread_id: str, turn: UUID4, body
                            for (owner, _), entry in state.workspace_processes.items.items())):
                 raise HTTPException(409, ACTIVE)
             try:
-                restored = await asyncio.to_thread(store.restore, scope, turn.hex)
+                restored = await asyncio.to_thread(store.restore, scope, turn.hex, body.undo or None)
             except (CheckpointError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
                 raise HTTPException(409, _reason(exc)) from None
             finally:

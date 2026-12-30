@@ -97,6 +97,156 @@ def test_dirty_staged_new_and_deleted_files_survive_restart(checkout):
         store.restore(scope, turn)
 
 
+@pytest.mark.parametrize("undo_hunks", [(0,), (1,), (2,), (0, 2)])
+def test_partial_hunks_preserve_dirty_baseline_index_and_line_endings(checkout, undo_hunks):
+    scope, store = checkout
+    root = scope.root
+    path = root / "file.txt"
+    path.write_bytes(b"staged\r\n")
+    git(root, "add", "file.txt")
+    index = (root / ".git/index").read_bytes()
+    first = b"".join(f"first {i}\r\n".encode() for i in range(10))
+    second = b"".join(f"second {i}\n".encode() for i in range(10))
+    baseline = b"user dirty\r\n" + first + b"removed\r\n" + second + b"old end"
+    agent = b"agent heading\r\nadded\r\n" + first + second + b"new end\r\n"
+    path.write_bytes(baseline)
+
+    turn = record(scope, store, lambda: path.write_bytes(agent))
+    item, = store.preview(scope, turn)["changes"]
+    assert len(item["hunks"]) == 3
+    assert "-agent heading␍" in item["hunks"][0]["diff"]
+    assert "+old end\n\\ 줄 끝에 개행 없음" in item["hunks"][2]["diff"]
+    restarted = checkpoints.MessageCheckpoints(store.directory)
+    assert restarted.preview(scope, turn)["changes"] == [item]
+    undo = [item["hunks"][index]["id"] for index in undo_hunks]
+    assert restarted.restore(scope, turn, undo) == 1
+    assert path.read_bytes() == (
+        (b"user dirty\r\n" if 0 in undo_hunks else b"agent heading\r\nadded\r\n")
+        + first + (b"removed\r\n" if 1 in undo_hunks else b"")
+        + second + (b"old end" if 2 in undo_hunks else b"new end\r\n")
+    )
+    assert (root / ".git/index").read_bytes() == index
+    with pytest.raises(checkpoints.CheckpointError, match="이미 사용"):
+        restarted.restore(scope, turn, [item["id"]])
+
+
+def test_partial_file_choices_and_conflicts_are_preflighted_together(checkout):
+    scope, store = checkout
+    root = scope.root
+    later = root / "file.txt"
+    new = root / "new.txt"
+    deleted = root / "nested/removed.txt"
+
+    def edit():
+        later.write_text("agent changed\n")
+        new.write_text("agent created\n")
+        deleted.unlink()
+
+    turn = record(scope, store, edit)
+    items = {item["path"]: item for item in store.preview(scope, turn)["changes"]}
+    assert items["new.txt"]["action"] == "delete" and not items["new.txt"]["hunks"]
+    assert items["nested/removed.txt"]["action"] == "create" and not items["nested/removed.txt"]["hunks"]
+    creation = items["new.txt"]["id"]
+    deletion = items["nested/removed.txt"]["id"]
+    later.write_text("user edited after the preview\n")
+    with pytest.raises(checkpoints.CheckpointError, match="이후 변경"):
+        store.restore(scope, turn, [creation, deletion, items["file.txt"]["hunks"][0]["id"]])
+    assert new.exists() and not deleted.exists()
+    preview = store.preview(scope, turn)
+    assert preview["status"] == "conflict"
+    assert {item["path"] for item in preview["changes"] if item["conflict"]} == {"file.txt"}
+    assert store.restore(scope, turn, [creation, deletion]) == 2
+    assert not new.exists()
+    assert deleted.read_text() == "remember me\n"
+    assert later.read_text() == "user edited after the preview\n"
+
+
+def test_partial_recovery_records_effective_target(checkout, monkeypatch):
+    scope, store = checkout
+    root = scope.root
+    file = root / "file.txt"
+    other = root / "nested/removed.txt"
+    context = "".join(f"line {i}\n" for i in range(10))
+    file.write_text("first before\n" + context + "last before\n")
+
+    def edit():
+        file.write_text("first after\n" + context + "last after\n")
+        other.write_text("other after\n")
+
+    turn = record(scope, store, edit)
+    first, second = store.preview(scope, turn)["changes"]
+    apply = checkpoints._apply
+
+    def fail_second(root_fd, turn, change):
+        if change.path == str(other.relative_to(root)):
+            raise OSError("disk error")
+        apply(root_fd, turn, change)
+
+    monkeypatch.setattr(checkpoints, "_apply", fail_second)
+    with pytest.raises(checkpoints.CheckpointError, match="복구 폴더"):
+        store.restore(scope, turn, [first["hunks"][0]["id"], second["id"]])
+    desired = "first before\n" + context + "last after\n"
+    assert file.read_text() == desired
+    assert other.read_text() == "other after\n"
+    with sqlite3.connect(store.directory / "messages.sqlite3") as conn:
+        status, encoded = conn.execute("SELECT status, changes FROM checkpoints WHERE id=?", (turn,)).fetchone()
+    assert status == "recovery"
+    assert checkpoints._contents(json.loads(encoded)[0]["before"]).decode() == desired
+    next_turn = record(scope, store, lambda: file.write_text("another edit\n"))
+    next_item, = store.preview(scope, next_turn)["changes"]
+    with pytest.raises(checkpoints.CheckpointError, match="확인해야 할 복원"):
+        store.restore(scope, next_turn, [next_item["id"]])
+
+
+def test_partial_selection_scope_and_shape(checkout):
+    scope, store = checkout
+    target = scope.root / "file.txt"
+    other_turn = record(scope, store, lambda: target.write_text("first turn\n"))
+    other_item, = store.preview(scope, other_turn)["changes"]
+    turn = record(scope, store, lambda: target.write_text("second turn\n"))
+    item, = store.preview(scope, turn)["changes"]
+    hunk, = item["hunks"]
+    for undo in ([], [hunk["id"], hunk["id"]], [item["id"], hunk["id"]],
+                 [other_item["id"]], [other_item["hunks"][0]["id"]], [item["id"], "0" * 64]):
+        with pytest.raises(checkpoints.CheckpointError, match="복원 선택"):
+            store.restore(scope, turn, undo)
+        assert target.read_text() == "second turn\n"
+    wrong = checkpoints.Scope(scope.workspace, "wrong", scope.root)
+    with pytest.raises(checkpoints.CheckpointError):
+        store.restore(wrong, turn, [hunk["id"]])
+    assert store.restore(scope, turn, [hunk["id"]]) == 1
+    assert target.read_text() == "first turn\n"
+
+
+@pytest.mark.parametrize("whole_only", ["mode", "preview budget", "line limit", "combined size"])
+def test_unsupported_hunks_fall_back_to_whole_file(checkout, monkeypatch, whole_only):
+    scope, store = checkout
+    path = scope.root / "file.txt"
+    baseline = b"".join(f"line {i}\n".encode() for i in range(10))
+    before, after = b"start\n" + baseline + b"old tail\n", b"long new start\n" + baseline + b"end\n"
+    path.write_bytes(before)
+
+    def edit():
+        path.write_bytes(after)
+        if whole_only == "mode":
+            path.chmod(0o755)
+
+    if whole_only == "combined size":
+        monkeypatch.setattr(checkpoints, "MAX_FILE_BYTES", max(len(before), len(after)))
+    turn = record(scope, store, edit)
+    if whole_only == "line limit":
+        monkeypatch.setattr(checkpoints, "MAX_DIFF_LINES", 1)
+    if whole_only == "preview budget":
+        monkeypatch.setattr(checkpoints, "MAX_PREVIEW_BYTES", 120)
+    item, = store.preview(scope, turn)["changes"]
+    assert not item["hunks"]
+    assert item["metadata"] == (whole_only == "mode")
+    assert item["truncated"] == (whole_only in {"preview budget", "line limit"})
+    assert store.restore(scope, turn, [item["id"]]) == 1
+    assert path.read_bytes() == before
+    assert path.stat().st_mode & 0o111 == 0
+
+
 @pytest.mark.parametrize("source", ["root", "nested", "ignored directory", "info", "core.excludesFile", "xdg"])
 def test_ignore_rule_changes_cannot_expose_existing_files_to_restore(checkout, tmp_path, monkeypatch, source):
     scope, store = checkout
@@ -422,6 +572,15 @@ async def test_websocket_turn_has_matching_checkpoint_on_reconnect_and_api(check
                                       headers={"Origin": "http://foreign"})).status_code == 403
             assert (await client.post(path + "/restore", json={"confirmed": True})).json() == {"restored": 1}
             assert (await client.post(path + "/restore", json={"confirmed": True})).status_code == 409
+            assert (scope.root / "file.txt").read_text() == "committed\n"
+
+            turn = record(scope, store, lambda: (scope.root / "file.txt").write_text("second edit\n"))
+            path = f"/threads/{scope.thread}/checkpoints/{turn}"
+            item, = (await client.get(path)).json()["changes"]
+            for body in ({"undo": []}, {"undo": None}, {"undo": ["../file.txt"]}, {"patch": "untrusted"}):
+                assert (await client.post(path + "/restore", json={"confirmed": True, **body})).status_code == 422
+            assert (await client.post(path + "/restore", json={"confirmed": True, "undo": ["0" * 64]})).status_code == 409
+            assert (await client.post(path + "/restore", json={"confirmed": True, "undo": [item["id"]]})).json() == {"restored": 1}
             assert (scope.root / "file.txt").read_text() == "committed\n"
     finally:
         release.set()
