@@ -85,8 +85,8 @@ def test_file_path_drop():
             # Entering an element sends only dragenter; dragover needs one more move on it.
             page.mouse.move(box["x"] + box["width"] / 2 + 2, box["y"] + box["height"] / 2)
 
-        def synthetic(kind, value):
-            return field.evaluate("""(el, [kind, value]) => {
+        def synthetic(kind, value, target=field):
+            return target.evaluate("""(el, [kind, value]) => {
                 const data = new DataTransfer();
                 if (kind === "Files") data.items.add(new File(["x"], value));
                 else data.setData(kind, value);
@@ -101,6 +101,15 @@ def test_file_path_drop():
         expect(spaced).to_be_visible()
         requests.clear()
 
+        # The type is predictable, so a drag from elsewhere can carry it with a plausible path.
+        def refuse_forged(target=field):
+            for value in ("README.md", "docs/fake.md", "C:/folder/file.ts", "C:\\folder\\file.ts"):
+                assert synthetic(drag_type("Drop-A"), value, target) == [False, False], value
+            expect(target).not_to_have_attribute("data-dropping", "")
+
+        refuse_forged()
+        expect(chips).to_have_count(0)
+
         # Feedback follows the pointer, and neither leaving nor Escape adds a path.
         hover(readme, editor)
         expect(field).to_have_attribute("data-dropping", "")
@@ -113,6 +122,15 @@ def test_file_path_drop():
         page.keyboard.press("Escape")
         expect(field).not_to_have_attribute("data-dropping", "")
         page.mouse.up()
+        refuse_forged()
+        expect(chips).to_have_count(0)
+
+        # Even during a real drag, only the path that drag started with is taken.
+        hover(readme, editor)
+        expect(field).to_have_attribute("data-dropping", "")
+        assert synthetic(drag_type("Drop-A"), "docs/fake.md") == [True, True]
+        page.keyboard.press("Escape")
+        page.mouse.up()
         expect(chips).to_have_count(0)
 
         for source in (readme, spaced, readme):
@@ -122,6 +140,8 @@ def test_file_path_drop():
         expect(chips).to_have_text(["README.md", "src/my file.ts"])
         expect(editor).to_have_value("Draft")
         expect(editor).to_be_focused()
+        refuse_forged()
+        expect(chips).to_have_text(["README.md", "src/my file.ts"])
 
         # Folders and tabs are not path drags.
         for source in (folder, page.locator('[data-slot="tab"]').first):
@@ -202,6 +222,8 @@ def test_file_path_drop():
         page.keyboard.press("Escape")
         expect(framed).not_to_have_attribute("data-dropping", "")
         page.mouse.up()
+        refuse_forged(framed)
+        expect(frame.locator(".prompt-bar__chip-name")).to_have_count(0)
         hover(readme, framed.locator("textarea"))
         page.mouse.up()
         expect(frame.locator(".prompt-bar__chip-name")).to_have_text(["README.md"])

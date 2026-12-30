@@ -32,7 +32,7 @@ import {
   PlusSignIcon,
   Tick02Icon
 } from '@hugeicons/core-free-icons';
-import { isWorkspaceRelativePath } from '@/lib/file-drag';
+import { activeFileDrag, endFileDrag, fileDragType, isWorkspaceRelativePath } from '@/lib/file-drag';
 import './PromptBar.css';
 
 export interface PromptBarSource {
@@ -81,7 +81,7 @@ export interface PromptBarProps {
   busy?: boolean;
   onSend: (text: string, detail: PromptBarSendDetail) => Promise<boolean>;
   onStop?: () => void;
-  pathDropType?: string;
+  pathDropWorkspace?: string;
   onAttach?: () => string | string[] | void | Promise<string | string[] | void>;
   onDictate?: () => string | void | Promise<string | void>;
   onCancelDictate?: () => void;
@@ -277,7 +277,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   busy = false,
   onSend,
   onStop,
-  pathDropType,
+  pathDropWorkspace,
   onAttach,
   onDictate,
   onCancelDictate,
@@ -555,8 +555,12 @@ const PromptBar: React.FC<PromptBarProps> = ({
     });
   };
 
+  const draggedPath = (e: DragEvent<HTMLDivElement>) =>
+    pathDropWorkspace && e.dataTransfer.types.includes(fileDragType(pathDropWorkspace))
+      ? activeFileDrag(pathDropWorkspace)
+      : null;
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (!pathDropType || !e.dataTransfer.types.includes(pathDropType)) return;
+    if (draggedPath(e) === null) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     setDropping(true);
@@ -566,10 +570,11 @@ const PromptBar: React.FC<PromptBarProps> = ({
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     setDropping(false);
-    if (!pathDropType || !e.dataTransfer.types.includes(pathDropType)) return;
+    const path = draggedPath(e);
+    if (!pathDropWorkspace || path === null) return;
     e.preventDefault();
-    const path = e.dataTransfer.getData(pathDropType);
-    if (!isWorkspaceRelativePath(path)) return;
+    endFileDrag();
+    if (e.dataTransfer.getData(fileDragType(pathDropWorkspace)) !== path || !isWorkspaceRelativePath(path)) return;
     attach([path]);
     focusInput();
   };

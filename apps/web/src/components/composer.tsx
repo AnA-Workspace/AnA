@@ -11,7 +11,6 @@ import { Button } from "@/components/ui/button";
 import { AGENTS, AGENT_LABELS, type AgentChoice } from "@/components/ui/agent-toggle";
 import { useWorkspacePaths } from "@/hooks/use-workspace-paths";
 import { COMPOSER_ROUTING_CHANGED, fetchComposerRouting, type ComposerRouting, type ConversationContext } from "@/lib/api";
-import { fileDragType } from "@/lib/file-drag";
 import { readChatDraft, subscribeStagedChatDraft, writeChatDraft } from "@/lib/chat-draft";
 
 const FILE_SOURCES = [{
@@ -286,7 +285,7 @@ export function Composer({
           busy={streaming}
           onSend={submit}
           onStop={onCancel}
-          pathDropType={fileDragType(workspaceId)}
+          pathDropWorkspace={workspaceId}
           onAttach={pickFile}
           onDictate={RecognitionClass ? dictate : undefined}
           onCancelDictate={() => {
