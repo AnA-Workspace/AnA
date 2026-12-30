@@ -125,6 +125,16 @@ prior report with `delegate.project_state(task_id=...)` and include the relevant
 evidence in the next task. Confirm access before relying on an artifact that
 may exist only in a worker checkout.
 
+**Goal acceptance items:** Leads can record named conditions with
+`delegate.update_goal(acceptance=[{id, description, kind, task_ids?}])`. ANA
+refuses `status=done` while any is unmet. `tasks` needs the listed tasks (all
+goal tasks when omitted) integrated with passing checks, `verify` needs the
+goal's verify command to pass, and `manual` needs `evidence=[{id, evidence}]`.
+`project_state` reports unmet reasons without running commands. Changing the
+goal requires resubmitting the list and renewing manual evidence. ANA checks
+that evidence exists and is current, not that it is true. Goals without items
+finish as before.
+
 ## Observability
 
 Self-hosted, so nothing leaves the machine:
