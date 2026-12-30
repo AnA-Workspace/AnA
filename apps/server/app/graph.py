@@ -1007,7 +1007,8 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
             prompt=mask_secrets(state["prompt"], configurable.get("secrets") or []),
             response=message, cost_usd=None,
             agent=last_agent or "claude",
-            meta={"error": message, "client_id": configurable.get("client_id") or "", **duration},
+            meta={"error": message, "client_id": configurable.get("client_id") or "",
+                  "checkpoint_id": configurable.get("checkpoint_id") or None, **duration},
         )
         writer({"type": "error", "text": message, "is_error": True, "session_id": None, **duration})
         return {"response_text": message}
@@ -1849,7 +1850,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
         # what later turns retrieve and what anyone reading the history sees.
         final_response = mask_secrets(final_response, configurable.get("secrets") or [])
         failure_reason = mask_secrets(failure_reason, configurable.get("secrets") or [])
-        if caught_exc is None and not final_response and not blocks:
+        if caught_exc is None and not final_response and not blocks and not configurable.get("checkpoint_id"):
             # The conversation's memory is this row. A turn that ends with
             # nothing to say is a real case — a cancel, mostly — but it used
             # to leave no trace of why the history has a gap in it.
@@ -1876,6 +1877,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                 meta={
                     **duration,
                     "client_id": configurable.get("client_id"),
+                    **({"checkpoint_id": configurable["checkpoint_id"]} if configurable.get("checkpoint_id") else {}),
                     "internal_turn": bool(configurable.get("internal_turn")),
                     **({"runtime_id": configurable["initial_worker"]["runtime_id"]}
                        if (configurable.get("initial_worker") or {}).get("runtime_id") else {}),

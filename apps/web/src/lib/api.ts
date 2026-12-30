@@ -105,6 +105,7 @@ export type HistoryTurn = {
     rung?: string;
     blocks?: HistoryBlock[];
     client_id?: string;
+    checkpoint_id?: string;
     internal_turn?: boolean;
     duration_ms?: number;
     subagents?: {

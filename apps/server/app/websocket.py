@@ -756,6 +756,7 @@ class ConversationSetup:
     worker_branch: bool = False
     preferred_agent: str = "auto"
     preferred_model: str = ""
+    checkpoint_workspace: str = ""
 
 
 async def prepare_conversation(app, requested_id: str) -> ConversationSetup:
@@ -783,6 +784,7 @@ async def prepare_conversation(app, requested_id: str) -> ConversationSetup:
     worker_branch = False
     preferred_agent = "auto"
     preferred_model = ""
+    checkpoint_workspace = ""
     try:
         workspace = await ensure_workspace(app.state.pool, requested_id)
         thread_id = workspace.id
@@ -792,6 +794,10 @@ async def prepare_conversation(app, requested_id: str) -> ConversationSetup:
         preferred_model = workspace.preferred_model
         checkout = (await get_workspace(app.state.pool, workspace.conversation_of)
                     if workspace.conversation_of else workspace) or workspace
+        if (not checkout.archived and not workspace.archived
+                and (not workspace.conversation_of or checkout.id == workspace.conversation_of)
+                and Path(checkout.path).resolve() == Path(workspace_dir).resolve()):
+            checkpoint_workspace = checkout.id
         worker_branch = workspace.parent_id is not None
 
         if checkout.container_enabled and containers_enabled():
@@ -854,6 +860,7 @@ async def prepare_conversation(app, requested_id: str) -> ConversationSetup:
         worker_branch=worker_branch,
         preferred_agent=preferred_agent,
         preferred_model=preferred_model,
+        checkpoint_workspace=checkpoint_workspace,
     )
 
 
@@ -884,6 +891,7 @@ async def ensure_runner(app, requested_id: str) -> TurnRunner:
         worker_branch=setup.worker_branch,
         preferred_agent=setup.preferred_agent,
         preferred_model=setup.preferred_model,
+        checkpoint_workspace=setup.checkpoint_workspace,
     )
     registry.put(runner)
     return runner
@@ -986,6 +994,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                 worker_branch=worker_branch,
                 preferred_agent=setup.preferred_agent,
                 preferred_model=setup.preferred_model,
+                checkpoint_workspace=setup.checkpoint_workspace,
             )
         except Exception as exc:  # noqa: BLE001 - build_adapter() raises on a
             # real misconfiguration (no API key in "api" mode). Say so and
@@ -1092,6 +1101,7 @@ async def chat_ws(websocket: WebSocket) -> None:
             # order instead of interrupting the turn in flight.
             accepted = await runner.submit(
                 frame.prompt, frame.agent, frame.plan_mode, frame.client_id, tier=frame.tier,
+                checkpoint=True,
             )
             if frame.client_id:
                 await websocket.send_json({"type": "prompt_ack", "client_id": frame.client_id,
@@ -1162,6 +1172,7 @@ async def _build_runner(
     worker_branch: bool = False,
     preferred_agent: str = "auto",
     preferred_model: str = "",
+    checkpoint_workspace: str = "",
 ) -> TurnRunner:
     """Everything one conversation needs, built once and reused by every
     connection that opens it.
@@ -1900,6 +1911,9 @@ async def _build_runner(
         container=bool(container_prefix),
         container_error=container_error,
         task_store=lambda thread, client, task: persist_task(app.state.pool, thread, client, task),
+        checkpoints=getattr(app.state, "message_checkpoints", None),
+        checkpoint_workspace=checkpoint_workspace,
+        registered_secrets=registered_secrets,
     )
 
 

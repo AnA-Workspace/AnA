@@ -5,6 +5,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -29,6 +30,7 @@ from apps.server.app.workspace_code_server import WorkspaceCodeServers
 from apps.server.app.workspace_merge import merge_workspace
 from apps.server.app.workspace_files import router as workspace_files_router
 from apps.server.app import read_only, scheduler
+from apps.server.app.message_checkpoints import MessageCheckpoints, router as message_checkpoints_router
 from apps.server.app.runners import RunnerRegistry
 from apps.server.app.gate import router as gate_router
 from apps.server.app.workspace_import import router as workspace_import_router
@@ -210,6 +212,9 @@ async def lifespan(app: FastAPI):
         # a turn takes minutes and must not die because someone opened another
         # workspace (apps/server/app/runners.py).
         app.state.runners = RunnerRegistry()
+        app.state.message_checkpoints = MessageCheckpoints(
+            Path(os.environ.get("ANA_STATE_DIR", "~/.ana")).expanduser().resolve() / "message-checkpoints"
+        )
         app.state.gate_registry = GateRegistry(
             approval_timeout=float(os.environ.get("ANA_APPROVAL_TIMEOUT_SECONDS", 300)),
             # Longer than an approval on purpose: an approval interrupts someone
@@ -236,6 +241,7 @@ async def lifespan(app: FastAPI):
             # Every runner, with its CLI subprocesses and gate tokens, belongs to
             # this process: shutting down without closing them leaves orphans.
             await app.state.runners.close_all()
+            await asyncio.gather(*tuple(app.state.message_checkpoints.restores.values()), return_exceptions=True)
             await app.state.workspace_processes.close()
 
     await pool.close()
@@ -248,6 +254,7 @@ app.include_router(workspace_import_router)
 app.include_router(capabilities_router)
 app.include_router(workspace_files_router)
 app.include_router(workspace_development_router)
+app.include_router(message_checkpoints_router)
 
 
 @app.middleware("http")

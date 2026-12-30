@@ -70,6 +70,7 @@ export type ChatEvent =
       role?: string;
       request_id?: string;
       client_id?: string;
+      checkpoint_id?: string;
       accepted?: boolean;
       items?: { client_id: string; text: string; agent: string; started_at: number }[];
       /** Server epoch seconds for the start of a turn or phase. */
@@ -121,6 +122,7 @@ export type MessageBlock =
 export type ChatMessage = {
   role: "user" | "agent";
   clientId?: string;
+  checkpointId?: string;
   internal?: boolean;
   /** The reply as one string — what history restore has, and what a copy of
    *  the message should contain. `blocks` carries the ordering. */
@@ -307,6 +309,7 @@ function messagesFromTurns(turns: HistoryTurn[]): ChatMessage[] {
     restored.push({
       role: "user",
       clientId: turn.meta?.client_id,
+      checkpointId: turn.meta?.checkpoint_id,
       internal: turn.meta?.internal_turn,
       text: turn.meta?.internal_turn ? "하위 작업 결과 취합" : turn.prompt,
       agent,
@@ -648,6 +651,7 @@ export function useChatSocket(initialThreadId: string) {
             {
               role: "user",
               clientId: event.client_id,
+              checkpointId: event.checkpoint_id,
               internal: event.internal,
               text: event.internal ? "하위 작업 결과 취합" : event.text,
               agent,
