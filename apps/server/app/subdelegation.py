@@ -204,7 +204,7 @@ class ParentRun:
             workspace_dir=self.worker.workspace, profile=record["profile"], task_id=task_id,
             control=None, usage_tracker=self.service.usage_tracker, native_agents=session.native_agents,
             send=session.send, secrets=self.service.secrets, origin_client_id=self.origin_client_id,
-            upstream=(), activity=session.activity,
+            upstream=(), activity=session.activity, workspace_id=self.workspace_id,
             pinned_reader=Reader(self.worker.workspace, head, ancestry_only=True),
             on_progress=lambda phase, **details: project.task_changed(task_id, phase, **details),
         )

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from packages.orchestrator.handoff import AGENTS
+from packages.observability.agent_usage import AgentUsage, valid_cost
 
 def _env_int(name: str, default: int) -> int:
     """An unparseable budget is a typo in .env, not a reason to refuse to
@@ -107,7 +108,7 @@ class _Sample:
     # What that work cost, when the CLI said. Only the dollar-capped agents
     # have a use for it, but every sample carries it rather than keeping two
     # histories that can disagree about when something happened.
-    usd: float = 0.0
+    usd: Optional[float] = None
 
 
 @dataclass
@@ -164,8 +165,8 @@ class WindowUsage:
 class UsageTracker:
     """Per-agent token history plus whatever the provider reported.
 
-    In memory on purpose: it answers "how close am I right now", and a restart
-    losing a few hours of samples is a smaller problem than a schema for it."""
+    Provider windows and estimates retain their own semantics. Reported work
+    also lives in the content-free monthly accounting ledger across restarts."""
 
     def __init__(self, five_hour_budget: Optional[int] = None, weekly_budget: Optional[int] = None):
         self.five_hour_budget = five_hour_budget or _env_int(
@@ -202,6 +203,11 @@ class UsageTracker:
         self._reported: dict[str, dict[str, dict]] = {}
         self._manual: dict[str, dict[str, dict[str, float]]] = {}
         state_dir = Path(os.environ.get("ANA_STATE_DIR", os.path.expanduser("~/.ana")))
+        self.accounting = AgentUsage(state_dir / "agent-usage.sqlite3")
+        for sample in self.accounting.samples():
+            self._samples.setdefault(sample["agent"], []).append(
+                _Sample(sample["started"], sample["tokens"] or 0, sample["usd"])
+            )
         self._manual_path = state_dir / "usage-estimates.json"
         try:
             self._manual = json.loads(self._manual_path.read_text(encoding="utf-8"))
@@ -310,26 +316,35 @@ class UsageTracker:
         return now - entry["at"] >= seconds
 
     def record_tokens(
-        self,
-        agent: str,
-        tokens: int,
-        *,
-        usd: float = 0.0,
-        now: Optional[float] = None,
+        self, agent: str, tokens: Optional[int], *, usd: Optional[float] = None,
+        now: Optional[float] = None, event_id: Optional[str] = None,
+        task_id: Optional[str] = None, workspace_id: Optional[str] = None,
+        model: Optional[str] = None, kind: Optional[str] = None,
     ) -> None:
-        """What a turn spent. `usd` is what the CLI said it cost, which is the
-        only thing a dollar-capped plan can be measured against."""
-        if tokens <= 0 and usd <= 0:
-            return
+        """Record a measurement once; omitted cost is unknown, explicit zero is known.
+
+        Runtime execution uses usage_run for admission and partial persistence.
+        event_id deduplicates imported/replayed external measurements.
+        """
+        if tokens is not None and (type(tokens) is not int or tokens < 0):
+            raise ValueError("tokens must be a nonnegative integer or None")
+        if usd is not None and not valid_cost(usd):
+            raise ValueError("usd must be finite and nonnegative or None")
         now = time.time() if now is None else now
-        samples = self._samples.setdefault(agent, [])
-        samples.append(_Sample(at=now, tokens=max(tokens, 0), usd=max(usd, 0.0)))
+        if self.accounting.record(agent, tokens, usd, now=now, event_id=event_id,
+                                  task_id=task_id, workspace_id=workspace_id,
+                                  model=model, kind=kind or "reported"):
+            self._record_window(agent, tokens or 0, usd=usd, now=now)
+
+    def _record_window(self, agent, tokens, *, usd=None, now=None):
+        now = time.time() if now is None else now
+        self._samples.setdefault(agent, []).append(_Sample(at=now, tokens=tokens, usd=usd))
         self._prune(agent, now)
 
     def record_cost(self, agent: str, usd: float, *, now: Optional[float] = None) -> None:
         """Cost with no token count attached, for a CLI that reports one and
         not the other."""
-        self.record_tokens(agent, 0, usd=usd, now=now)
+        self.record_tokens(agent, None, usd=usd, now=now)
 
     def record_reported(self, agent: str, payload: Optional[dict]) -> None:
         """Takes the Claude CLI's rate_limit_event windows as-is."""
@@ -414,7 +429,7 @@ class UsageTracker:
         return sum(s.tokens for s in self._samples.get(agent, []) if s.at >= since)
 
     def _usd_since(self, agent: str, since: float, now: float) -> float:
-        return sum(s.usd for s in self._samples.get(agent, []) if s.at >= since)
+        return sum(s.usd or 0.0 for s in self._samples.get(agent, []) if s.at >= since)
 
     def snapshot(self, *, now: Optional[float] = None) -> dict:
         now = time.time() if now is None else now

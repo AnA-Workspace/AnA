@@ -7,8 +7,10 @@ with no provider, no database and no second agent.
 """
 import asyncio
 import json
+import time
 from copy import deepcopy
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,6 +20,7 @@ import yaml
 from pydantic import SecretStr
 
 from apps.server.app import gate, subdelegation, websocket
+from packages.adapters.base import AdapterEvent
 from apps.server.tests.test_agent_profiles import LADDER, Project
 from packages.mcp.servers import delegate, subdelegate
 from packages.mcp.servers.repo_reader import Reader, call
@@ -27,6 +30,7 @@ from apps.server.tests.test_read_only_agents import provider, response, message,
 from packages.orchestrator.project import ProjectCoordinator
 from packages.mcp.wiring import resolve_for_role
 from packages.orchestrator.routing import load_routing_table
+from packages.observability.limits import UsageTracker
 
 # The worker ladder's codex rung: the only CLI the read-only child may route
 # through, at the lowest tier so it is always at or below the parent.
@@ -147,6 +151,183 @@ async def release_parent(sub):
     await asyncio.gather(*list(sub.session.active_delegations), return_exceptions=True)
 
 
+@pytest.fixture
+def metered_sub(sub, monkeypatch):
+    """Keep the real parent stream, child runtime and isolated SQLite ledger."""
+    tracker = UsageTracker()
+    monkeypatch.setattr(sub.app.state, "usage_tracker", tracker)
+    monkeypatch.setattr(sub.coordinator.subdelegation, "usage_tracker", tracker)
+    builder = websocket.build_adapter
+
+    def build(token, **kwargs):
+        adapter = builder(token, **kwargs)
+        stream = adapter.run_stream
+        adapter.model = kwargs.get("model")
+
+        async def run(prompt, session_id=None):
+            # The result repeats these five tokens; accounting must count once.
+            yield AdapterEvent(type="usage", usage={"total_tokens": 5}, cost_usd=0.01)
+            async for event in stream(prompt, session_id=session_id):
+                yield event
+
+        adapter.run_stream = run
+        return adapter
+
+    monkeypatch.setattr(websocket, "build_adapter", build)
+    monkeypatch.setattr(websocket, "build_codex_adapter", build)
+    return sub
+
+
+async def test_parent_and_child_are_metered_once_with_server_bound_scope(metered_sub, monkeypatch):
+    sub = metered_sub
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert "Use the pinned commit or a full ancestor commit id" in body["instructions"]
+        if len(calls) == 1:
+            return response(api_tool("list_files"))
+        assert "uncommitted.txt" not in body["input"][-1]["output"]
+        return response(message("Pinned findings"))
+
+    provider(monkeypatch, handler)
+    assigned = await held_parent(sub, allow_subdelegation=True)
+    parent = sub.task(assigned)
+    (Path(parent["workspace_path"]) / "uncommitted.txt").write_text("private draft")
+    worker = only_worker(sub)
+    child_id = (await post(sub, "/gate/subdelegate", CHILD, worker.token)).json()["task_id"]
+    await drain(sub)
+    for _ in range(2):
+        polled = (await post(sub, "/gate/subdelegate", {"task_id": child_id}, worker.token)).json()
+        assert polled["status"] == "done" and polled["output"] == "Pinned findings"
+        assert polled["read_only_head"] == parent["worker_base_commit"]
+    await release_parent(sub)
+
+    tracker = sub.app.state.usage_tracker
+    runs = tracker.accounting.report()["runs"]
+    assert len(runs) == 2 and len(calls) == 2
+    parent_run, = [run for run in runs if run["kind"] == "worker"]
+    child_run, = [run for run in runs if run["kind"] == "read_only"]
+    assert (parent_run["agent"], parent_run["task_id"], parent_run["workspace_id"], parent_run["model"]) == (
+        "claude", f"routed:{parent['id']}", "project", sub.calls[0]["model"],
+    )
+    assert (parent_run["tokens"], parent_run["usd"], parent_run["state"], parent_run["tokens_complete"]) == (5, 0.01, "done", 1)
+    assert (child_run["agent"], child_run["task_id"], child_run["workspace_id"], child_run["model"]) == (
+        "codex", child_id, parent["workspace_id"], CODEX["model"],
+    )
+    assert (child_run["tokens"], child_run["usd"], child_run["state"], child_run["tokens_complete"], child_run["usd_complete"]) == (
+        36, None, "done", 1, 0,
+    )
+    assert len(tracker._samples["claude"]) == len(tracker._samples["codex"]) == 1
+
+
+@pytest.mark.parametrize("axis", ["tokens", "usd"])
+async def test_exhausted_child_budget_prevents_provider_and_reservation(metered_sub, axis):
+    sub = metered_sub
+    tracker = sub.app.state.usage_tracker
+    tracker.accounting.record("codex", 20, 0.1, now=time.time(), event_id="prior")
+    tracker.accounting.set_budget("codex", tokens=20 if axis == "tokens" else None,
+                                  usd=0.1 if axis == "usd" else None)
+    # The default mocked provider fails the test if it is reached.
+    await held_parent(sub, allow_subdelegation=True)
+    worker = only_worker(sub)
+    answer = (await post(sub, "/gate/subdelegate", CHILD, worker.token)).json()
+    await drain(sub)
+    result = (await post(sub, "/gate/subdelegate", {"task_id": answer["task_id"]}, worker.token)).json()
+    assert result["status"] == "error" and "예산에 도달" in result["error"]
+    codex_runs = [run for run in tracker.accounting.report()["runs"] if run["agent"] == "codex"]
+    assert len(codex_runs) == 1 and codex_runs[0]["id"] == "prior"
+    assert tracker.accounting.report()["agents"]["codex"]["active_runs"] == 0
+    assert worker.subdelegation.valid()
+    await release_parent(sub)
+
+
+@pytest.mark.parametrize("usage,subtotal", [(None, None), ({"input_tokens": 7}, 7), ({"total_tokens": 18}, 18)])
+async def test_parent_cancellation_releases_both_reservations_and_keeps_partial_reports(
+    metered_sub, monkeypatch, usage, subtotal,
+):
+    sub = metered_sub
+    tracker = sub.app.state.usage_tracker
+    tracker.accounting.set_budget("codex", tokens=1000, usd=None)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json={"status": "completed", "usage": usage,
+                                             "output": [api_tool("list_files")]})
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    provider(monkeypatch, handler)
+    assigned = await held_parent(sub, allow_subdelegation=True)
+    worker = only_worker(sub)
+    child_id = (await post(sub, "/gate/subdelegate", CHILD, worker.token)).json()["task_id"]
+    await asyncio.wait_for(started.wait(), 5)
+    await post(sub, "/gate/project", {"action": "control", "task_id": assigned["task_id"], "operation": "cancel"})
+    await asyncio.wait_for(asyncio.gather(sub.coordinator.manager.by_id[assigned["task_id"]],
+                                          return_exceptions=True), 5)
+    await release_parent(sub)
+    await drain(sub)
+    assert cancelled.is_set() and not worker.subdelegation.valid()
+    assert sub.coordinator.state["tasks"][child_id]["status"] == "cancelled"
+    report = tracker.accounting.report()
+    assert len(report["runs"]) == 2 and calls == 2
+    parent_run, = [run for run in report["runs"] if run["kind"] == "worker"]
+    child_run, = [run for run in report["runs"] if run["kind"] == "read_only"]
+    assert parent_run["state"] == child_run["state"] == "interrupted"
+    assert parent_run["tokens"] == 5 and child_run["tokens"] == subtotal
+    assert child_run["task_id"] == child_id and child_run["workspace_id"] == sub.task(assigned)["workspace_id"]
+    assert child_run["tokens_complete"] == child_run["usd_complete"] == 0 and child_run["usd"] is None
+    assert report["agents"]["claude"]["active_runs"] == report["agents"]["codex"]["active_runs"] == 0
+    assert "부분 보고" in report["agents"]["codex"]["blocked_reason"]
+    assert len(tracker._samples["codex"]) == len(tracker._samples["claude"]) == 1
+
+    # Acknowledgment clears uncertainty, and a real subsequent child can run.
+    assert tracker.accounting.acknowledge_incomplete("codex") == 1
+    provider(monkeypatch, lambda _: response(message("After acknowledgment")))
+    sub.started.clear()
+    sub.hold = asyncio.Event()
+    await sub.run_task(title="다시 조사", prompt="Retry", branch="feat/retry-parent", allow_subdelegation=True)
+    await asyncio.wait_for(sub.started.wait(), 5)
+    worker = only_worker(sub)
+    retried = (await post(sub, "/gate/subdelegate", CHILD, worker.token)).json()["task_id"]
+    await drain(sub)
+    result = (await post(sub, "/gate/subdelegate", {"task_id": retried}, worker.token)).json()
+    assert result["status"] == "done"
+    assert tracker.accounting.report()["agents"]["codex"]["active_runs"] == 0
+    await release_parent(sub)
+
+
+async def test_budgeted_codex_parent_refuses_same_agent_child_without_waiting(metered_sub, tmp_path, monkeypatch):
+    sub = metered_sub
+    path = tmp_path / "same-agent.yaml"
+    path.write_text(yaml.safe_dump({"lead": [CODEX]}))
+    monkeypatch.setenv("ANA_ROUTING_RULES", str(path))
+    tracker = sub.app.state.usage_tracker
+    tracker.accounting.set_budget("codex", tokens=1000, usd=None)
+    assigned = await held_parent(sub, tier="Low", allow_subdelegation=True)
+    worker = only_worker(sub)
+    assert tracker.accounting.report()["agents"]["codex"]["active_runs"] == 1
+    child_id = (await post(sub, "/gate/subdelegate", CHILD, worker.token)).json()["task_id"]
+    await drain(sub)
+    result = (await post(sub, "/gate/subdelegate", {"task_id": child_id}, worker.token)).json()
+    assert result["status"] == "error" and "다른 실행이 진행 중" in result["error"]
+    report = tracker.accounting.report()
+    assert len(report["runs"]) == 1 and report["runs"][0]["task_id"] == f"routed:{assigned['task_id']}"
+    assert worker.subdelegation.valid() and sub.coordinator.manager.running == 1
+    await release_parent(sub)
+    report = tracker.accounting.report()
+    assert report["agents"]["codex"]["active_runs"] == 0
+    assert report["agents"]["codex"]["blocked_reason"] is None
+
+
 async def test_without_the_opt_in_every_subdelegation_door_is_shut(sub):
     assigned = await held_parent(sub)
     worker = only_worker(sub)
@@ -238,6 +419,8 @@ async def test_the_opt_in_grants_one_pinned_child_scoped_to_its_parent(sub, monk
     assert run["pinned_reader"].ancestry_only is True
     assert run["pinned_reader"].root == parent["workspace_path"]
     assert run["control"] is None
+    assert run["workspace_id"] == parent["workspace_id"]
+    assert run["task_id"] == child_id != parent["id"]
 
     release.set()
     await drain(sub)

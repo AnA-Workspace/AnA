@@ -8,6 +8,11 @@ from pydantic import SecretStr
 
 from packages.adapters.env_builder import READ_ONLY_API_KEY_ENV as API_KEY_ENV
 from packages.governance.secrets import Secret, mask
+from packages.observability.agent_usage import (
+    AgentBudgetExceeded,
+    token_measurement,
+    usage_run,
+)
 from packages.mcp.servers import repo_reader
 from packages.orchestrator.profiles import PROFILES
 from packages.orchestrator.timeline import TurnTiming
@@ -34,7 +39,7 @@ def api_key_for(route, credential: SecretStr | None) -> str:
     return key
 
 
-async def _investigate(route, key, reader, profile, instruction, upstream, clean, progress, usage_tracker):
+async def _investigate(route, key, reader, profile, instruction, upstream, clean, progress, measurement):
     role = PROFILES[profile]
     dependencies = [{k: item[k] for k in ("id", "commit", "read_only_head", "output") if item.get(k)}
                     for item in upstream]
@@ -69,9 +74,11 @@ async def _investigate(route, key, reader, profile, instruction, upstream, clean
             response = await client.post(RESPONSES_URL, json=request, headers={"Authorization": f"Bearer {key}"})
             response.raise_for_status()
             payload = response.json()
-            tokens = (payload.get("usage") or {}).get("total_tokens")
-            if isinstance(tokens, int) and tokens > 0:
-                usage_tracker.record_tokens(route.agent, tokens)
+            tokens, complete = token_measurement(payload.get("usage"))
+            # Each Responses request replays the whole conversation, so its
+            # usage is additive across tool-call rounds. The API gives no USD
+            # figure: leave cost unknown rather than pretending it was zero.
+            measurement.add_usage(tokens=tokens, complete=complete)
             if payload.get("status") != "completed":
                 raise ValueError("읽기 전용 모델의 답변이 완료되지 않았습니다.")
             items = payload["output"]
@@ -103,7 +110,8 @@ async def _investigate(route, key, reader, profile, instruction, upstream, clean
 
 
 async def run(title, prompt, *, route, key, workspace_dir, profile, task_id, control, usage_tracker,
-              native_agents, send, secrets, origin_client_id, upstream, activity, on_progress=None, pinned_reader=None):
+              native_agents, send, secrets, origin_client_id, upstream, activity, workspace_id="",
+              on_progress=None, pinned_reader=None):
     runtime_id = f"routed:{task_id}"
     private_values = [*(secrets or []), Secret("server", API_KEY_ENV, key)]
     timing = TurnTiming()
@@ -135,9 +143,15 @@ async def run(title, prompt, *, route, key, workspace_dir, profile, task_id, con
     async def investigate(instruction):
         async with asyncio.timeout(TASK_TIMEOUT_SECONDS):
             reader = pinned_reader or await repo_reader.Reader.at_head(workspace_dir)
-            return reader.commit, await _investigate(
-                route, key, reader, profile, instruction, upstream, clean, progress, usage_tracker,
-            )
+            with usage_run(
+                usage_tracker, route.agent, task_id=task_id, workspace_id=workspace_id,
+                model=route.model, kind="read_only",
+            ) as measurement:
+                output = await _investigate(
+                    route, key, reader, profile, instruction, upstream, clean, progress, measurement,
+                )
+                measurement.result = True
+                return reader.commit, output
 
     try:
         while True:
@@ -158,6 +172,8 @@ async def run(title, prompt, *, route, key, workspace_dir, profile, task_id, con
                         continue
                 head, output = await worker
                 result = {"status": "done", "output": output, "read_only_head": head}
+            except AgentBudgetExceeded as exc:
+                result = {"status": "error", "error": str(exc)}
             except TimeoutError:
                 result = {"status": "error", "error": "읽기 전용 작업의 실행 시간이 초과되었습니다."}
             except HTTPStatusError as exc:

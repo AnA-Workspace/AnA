@@ -1,9 +1,9 @@
-import type { TaskProgressMetadata } from "@/lib/task-progress";
+import type { TaskProgressMetadata } from "./task-progress.ts";
 import {
   resolveApiBase,
   resolveSocketUrl,
   type AddressEnv,
-} from "@/lib/urls";
+} from "./urls.ts";
 
 /** Where the FastAPI server is reachable from the browser.
  *
@@ -793,6 +793,70 @@ export async function saveUsageEstimate(estimate: {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(estimate),
+  });
+}
+
+/** An agent's monthly accounting and budget state. `usd: null` means no
+ *  complete USD figure exists — distinct from an explicit zero cost. */
+export type AgentAccounting = {
+  runs: number;
+  tokens: number;
+  usd: number | null;
+  tokens_incomplete: number;
+  usd_incomplete: number;
+  tokens_unacknowledged: number;
+  usd_unacknowledged: number;
+  active_runs: number;
+  budget: { tokens: number | null; usd: number | null };
+  blocked_reason: string | null;
+};
+export type UsageRunRecord = {
+  id: string;
+  agent: string;
+  task_id: string | null;
+  workspace_id: string | null;
+  model: string | null;
+  kind: string;
+  started: number;
+  ended: number | null;
+  state: string;
+  tokens: number | null;
+  usd: number | null;
+  tokens_complete: number;
+  usd_complete: number;
+  acknowledged: number;
+};
+export type UsageReport = {
+  agents: Record<string, AgentAccounting>;
+  runs: UsageRunRecord[];
+  period: string;
+  starts_at: number;
+  resets_at: number;
+  tracking_since: number;
+};
+
+export function fetchUsageReport(): Promise<UsageReport> {
+  return api<UsageReport>("/usage/report");
+}
+
+/** Omitted fields keep their stored value; `null` clears that budget. */
+export async function saveUsageBudget(body: {
+  agent: string;
+  tokens?: number | null;
+  usd?: number | null;
+}): Promise<UsageReport> {
+  return api<UsageReport>("/usage/budgets", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function acknowledgeUsageBudget(agent: string): Promise<UsageReport & { acknowledged: number }> {
+  return api<UsageReport & { acknowledged: number }>("/usage/budgets/ack", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ agent }),
   });
 }
 
