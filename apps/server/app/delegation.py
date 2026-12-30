@@ -219,7 +219,8 @@ async def run_routed_task(
         return await read_only_runtime.run(
             title, prompt, route=route, key=key, workspace_dir=workspace_dir, profile=profile,
             task_id=task_id or uuid.uuid4().hex, control=control, usage_tracker=usage_tracker,
-            native_agents=native_agents, send=send, secrets=secrets, origin_client_id=origin_client_id,
+            workspace_id=thread_id, native_agents=native_agents, send=send, secrets=secrets,
+            origin_client_id=origin_client_id,
             upstream=upstream, activity=activity,
             on_progress=on_progress,
         )
@@ -422,7 +423,7 @@ async def run_routed_task(
         try:
             result = await run_checked(
                 routes, task, prompt, branch.path,
-                worker_factory=worker_factory, usage_tracker=usage_tracker,
+                worker_factory=worker_factory, usage_tracker=usage_tracker, workspace_id=thread_id,
                 announce=announce, secrets=secrets, activity=activity,
                 agent_id=agent_id, cooldowns=cooldowns, checkout=checkout,
             )
@@ -537,6 +538,7 @@ async def run_routed_task(
 async def _run_ladder(
     routes, task: dict, prompt: str, cwd: str, *, worker_factory, usage_tracker,
     announce, secrets, activity, agent_id: str, cooldowns, resume=None, checkout=None,
+    workspace_id: str = "",
 ) -> dict:
     """Runs one delegated task down the worker ladder, in `cwd`.
 
@@ -600,6 +602,8 @@ async def _run_ladder(
                     key=agent_id,
                     session_id=(resume[2] if resume and resume[:2] == (route.agent, route.model) else None),
                     on_session=lambda session_id: task.update(session_id=session_id),
+                    usage_tracker=usage_tracker, agent=route.agent, task_id=agent_id,
+                    workspace_id=workspace_id,
                 ),
                 tracker=activity,
                 key=agent_id,
@@ -609,7 +613,6 @@ async def _run_ladder(
             error = run.error or ""
             output = run.output or ""
             failed = run.failed
-            usage_tracker.record_tokens(route.agent, run.tokens, usd=float(run.cost_usd or 0.0))
         except IdleTimeout as idle:
             idle_for = idle.idle_for
             # A stalled worker that left no commit and no dirty files did no

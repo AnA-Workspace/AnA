@@ -1018,6 +1018,51 @@ def _epoch(moment: datetime | None) -> float | None:
     return moment.timestamp()
 
 
+class UsageBudgetUpdate(BaseModel):
+    agent: str
+    # Both optional: null clears that cap; omitted keeps the stored one.
+    tokens: int | None = None
+    usd: float | None = None
+
+
+@app.get("/usage/report")
+async def usage_report(request: Request) -> dict:
+    """Per-agent monthly accounting: measured tokens/USD, budgets and blocks.
+
+    The period is the UTC calendar month (`starts_at`..`resets_at`). Unknown or
+    partial reports stay unknown rather than becoming zero, and are shown in
+    the breakdown so a blocked agent explains itself."""
+    return request.app.state.usage_tracker.accounting.report()
+
+
+@app.put("/usage/budgets")
+async def put_usage_budget(request: Request, body: UsageBudgetUpdate) -> dict:
+    accounting = request.app.state.usage_tracker.accounting
+    current = accounting.report()["agents"].get(body.agent, {}).get("budget") or {}
+    tokens = body.tokens if "tokens" in body.model_fields_set else current.get("tokens")
+    usd = body.usd if "usd" in body.model_fields_set else current.get("usd")
+    try:
+        accounting.set_budget(body.agent, tokens, usd)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return accounting.report()
+
+
+class UsageAckUpdate(BaseModel):
+    agent: str
+
+
+@app.post("/usage/budgets/ack")
+async def ack_usage_budget(request: Request, body: UsageAckUpdate) -> dict:
+    """Acknowledge this month's unknown/partial reports for one agent."""
+    accounting = request.app.state.usage_tracker.accounting
+    try:
+        acknowledged = accounting.acknowledge_incomplete(body.agent)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"acknowledged": acknowledged, **accounting.report()}
+
+
 @app.get("/usage/estimates")
 async def usage_estimates(request: Request) -> dict:
     return {"estimates": request.app.state.usage_tracker.estimates()}

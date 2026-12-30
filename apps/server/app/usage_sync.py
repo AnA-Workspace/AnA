@@ -123,7 +123,7 @@ async def sync_claude(tracker, adapter_factory: Callable) -> dict:
 
     reported: Optional[dict] = None
     tokens = 0
-    cost_usd = 0.0
+    cost_usd: Optional[float] = None
     error = ""
     try:
         async with asyncio.timeout(probe_timeout_seconds()):
@@ -133,7 +133,8 @@ async def sync_claude(tracker, adapter_factory: Callable) -> dict:
                 if event.type in ("usage", "result"):
                     tokens += _tokens(event.usage)
                 if event.type == "result":
-                    cost_usd = float(event.cost_usd or 0.0)
+                    if event.cost_usd is not None:
+                        cost_usd = float(event.cost_usd)
                     if event.is_error and event.text:
                         error = event.text
                 if event.type == "error" and event.text:
@@ -146,8 +147,10 @@ async def sync_claude(tracker, adapter_factory: Callable) -> dict:
         with contextlib.suppress(Exception):
             await adapter.terminate()
 
-    if tokens or cost_usd:
-        tracker.record_tokens("claude", tokens, usd=cost_usd)
+    if tokens or cost_usd is not None:
+        # An absent USD figure stays unknown; the short probe is its own
+        # execution attempt and must not be counted twice with a chat turn.
+        tracker.record_tokens("claude", tokens or None, usd=cost_usd, kind="usage_probe")
     if reported:
         tracker.record_reported("claude", reported)
         return {"agent": "claude", "refreshed": True, "source": "probe turn",

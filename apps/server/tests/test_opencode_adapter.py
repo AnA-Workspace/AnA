@@ -105,11 +105,11 @@ async def test_run_stream_sums_steps_into_one_result(tmp_path):
 
     kinds = [e.type for e in events]
     # One model event (the stream never names the model itself), then the
-    # reasoning part, the two tool calls, the text, and the synthesized result.
-    assert kinds == ["model", "reasoning", "tool", "tool", "text", "result"]
+    # reasoning part, two tools, cumulative step usage, text and final result.
+    assert kinds == ["model", "reasoning", "tool", "usage", "tool", "text", "usage", "result"]
     assert events[0].model == "opencode/space-bunny-free"
     assert events[1].text == "thinking…"
-    assert events[4].text == "pong"
+    assert events[5].text == "pong"
 
     result = events[-1]
     assert result.text == "pong"

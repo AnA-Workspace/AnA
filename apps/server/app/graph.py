@@ -30,6 +30,7 @@ from packages.orchestrator.breaker import (
     thread_budget_exceeded,
 )
 from packages.governance.secrets import mask as mask_secrets
+from packages.observability.agent_usage import metered_stream, token_measurement
 from packages.observability.codex_usage import read_rate_limits as read_codex_rate_limits
 from packages.orchestrator import branches, context as shared_context, verification, worktrees
 from packages.observability.metrics import record_failover, record_subagent, record_turn
@@ -288,6 +289,7 @@ async def _run_worker(
     key: Optional[str] = None,
     session_id: Optional[str] = None,
     on_session=None,
+    usage_tracker=None, agent=None, task_id=None, workspace_id=None,
 ) -> WorkerRun:
     """Run a worker turn, optionally resuming its native session after an update.
     Errors are returned, not raised — the supervisor turns them into
@@ -304,55 +306,58 @@ async def _run_worker(
     working even while the gate sees nothing."""
     run = WorkerRun(adapter=adapter)
     try:
-        async for event in adapter.run_stream(prompt, session_id=session_id):
-            if event.session_id:
-                run.session_id = event.session_id
-                if on_session is not None:
-                    on_session(event.session_id)
-            if tracker is not None:
-                tracker.touch(key)
-            # Reported once, usually on the first frame; kept so the task can
-            # say which model did the work rather than only which CLI.
-            if getattr(event, "model", None):
-                run.model = event.model
-            if event.type == "text":
-                run.output += event.text
-                if on_text is not None:
-                    update = on_text(event.text)
+        async with metered_stream(adapter, prompt, session_id=session_id, tracker=usage_tracker, agent=agent,
+                                  task_id=task_id or key, workspace_id=workspace_id,
+                                  model=getattr(adapter, "model", None), kind="worker") as events:
+            async for event in events:
+                if event.session_id:
+                    run.session_id = event.session_id
+                    if on_session is not None:
+                        on_session(event.session_id)
+                if tracker is not None:
+                    tracker.touch(key)
+                # Reported once, usually on the first frame; kept so the task can
+                # say which model did the work rather than only which CLI.
+                if getattr(event, "model", None):
+                    run.model = event.model
+                if event.type == "text":
+                    run.output += event.text
+                    if on_text is not None:
+                        update = on_text(event.text)
+                        if inspect.isawaitable(update):
+                            await update
+                elif event.type == "reasoning" and event.text and on_reasoning is not None:
+                    update = on_reasoning(event.text)
                     if inspect.isawaitable(update):
                         await update
-            elif event.type == "reasoning" and event.text and on_reasoning is not None:
-                update = on_reasoning(event.text)
-                if inspect.isawaitable(update):
-                    await update
-            elif event.type == "result":
-                # The result event is the CLI's final answer. Streaming text
-                # can contain earlier progress messages, or miss a final
-                # chunk; pass the complete final answer to the lead.
-                if event.text:
-                    run.output = event.text
-                if event.cost_usd:
-                    run.cost_usd += event.cost_usd
-                run.tokens += _tokens_from_usage(event.usage)
-                if event.is_error:
-                    run.failed = True
+                elif event.type == "result":
+                    # The result event is the CLI's final answer. Streaming text
+                    # can contain earlier progress messages, or miss a final
+                    # chunk; pass the complete final answer to the lead.
                     if event.text:
+                        run.output = event.text
+                    if event.cost_usd is not None:
+                        run.cost_usd = event.cost_usd
+                    run.tokens = max(run.tokens, _tokens_from_usage(event.usage))
+                    if event.is_error:
+                        run.failed = True
+                        if event.text:
+                            run.error = event.text
+                        elif not run.error:
+                            run.error = "CLI reported a failed turn"
+                elif event.type == "usage":
+                    run.tokens = max(run.tokens, _tokens_from_usage(event.usage))
+                elif event.type == "tool" and event.raw and event.raw.get("tool"):
+                    if on_tool is not None:
+                        update = on_tool(event.raw["tool"])
+                        if inspect.isawaitable(update):
+                            await update
+                elif event.type == "error":
+                    run.failed = True
+                    if event.text and not is_recoverable_failure(run.error):
                         run.error = event.text
                     elif not run.error:
-                        run.error = "CLI reported a failed turn"
-            elif event.type == "usage":
-                run.tokens += _tokens_from_usage(event.usage)
-            elif event.type == "tool" and event.raw and event.raw.get("tool"):
-                if on_tool is not None:
-                    update = on_tool(event.raw["tool"])
-                    if inspect.isawaitable(update):
-                        await update
-            elif event.type == "error":
-                run.failed = True
-                if event.text and not is_recoverable_failure(run.error):
-                    run.error = event.text
-                elif not run.error:
-                    run.error = event.text or "CLI exited with an error"
+                        run.error = event.text or "CLI exited with an error"
     finally:
         # The worker's subprocess must not outlive the fan-out, including when
         # the turn is cancelled mid-flight.
@@ -363,7 +368,7 @@ async def _run_worker(
 
 async def _work_the_task(
     task, prompt, base_prompt, cwd, routes, worker_factory, writer,
-    *, card=None, tracker=None, secrets=(), checkout=None,
+    *, card=None, tracker=None, secrets=(), checkout=None, usage_tracker=None, workspace_id=None,
 ):
     """Runs one task's worker, re-dispatching once when ANA's own check fails.
 
@@ -413,7 +418,8 @@ async def _work_the_task(
                     else None
                 ),
                 tracker=tracker,
-                key=task.id,
+                key=task.id, usage_tracker=usage_tracker, agent=route.agent,
+                task_id=task.id, workspace_id=workspace_id,
             )
             run.extras["agent"] = route.agent
             run.extras["execution"] = {"status": "error" if run.failed or run.error else "done", "error": run.error}
@@ -546,15 +552,15 @@ def _status(writer, phase: str, agent: str, count: int = 0) -> None:
     )
 
 
-async def _plan_turn(adapter, prompt: str, *, tracer, trace, on_event=None):
+async def _plan_turn(adapter, prompt: str, *, tracer, trace, on_event=None, usage=None):
     """Asks the lead for a plan. A planning call that fails costs latency, not
     the turn: parse_plan() falls back to a direct answer."""
     return await _ask_for_plan(adapter, build_planning_prompt(prompt), tracer=tracer,
-                               trace=trace, span="plan", on_event=on_event)
+                               trace=trace, span="plan", on_event=on_event, usage=usage)
 
 
 async def _replan_turn(adapter, prompt: str, results: list[dict], existing_ids, *,
-                       tracer, trace, round_index: int, on_event=None):
+                       tracer, trace, round_index: int, on_event=None, usage=None):
     """Between rounds: shown what came back, does the lead want another step?
 
     A plan written before anything ran is a guess about what the work will need.
@@ -572,26 +578,27 @@ async def _replan_turn(adapter, prompt: str, results: list[dict], existing_ids, 
         # those finished ids in `needs`.
         id_offset=len(tuple(existing_ids)),
         known_ids=existing_ids,
-        on_event=on_event,
+        on_event=on_event, usage=usage,
     )
 
 
 async def _ask_for_plan(adapter, prompt: str, *, tracer, trace, span: str,
-                        id_offset: int = 0, known_ids=(), on_event=None):
+                        id_offset: int = 0, known_ids=(), on_event=None, usage=None):
     planning = WorkerRun()
     with tracer.span(trace, name=span):
         try:
-            async for event in adapter.run_stream(prompt, session_id=None):
-                # Every event is a sign of life, which is what the caller's
-                # timeout is actually watching for.
-                if on_event is not None:
-                    on_event()
-                if event.type == "text":
-                    planning.output += event.text
-                elif event.type == "result" and event.is_error:
-                    planning.error = event.text or planning.output
-                elif event.type == "error":
-                    planning.error = event.text or planning.error
+            async with metered_stream(adapter, prompt, kind="planning", **(usage or {"agent": "unknown"})) as events:
+                async for event in events:
+                    # Every event is a sign of life, which is what the caller's
+                    # timeout is actually watching for.
+                    if on_event is not None:
+                        on_event()
+                    if event.type == "text":
+                        planning.output += event.text
+                    elif event.type == "result" and event.is_error:
+                        planning.error = event.text or planning.output
+                    elif event.type == "error":
+                        planning.error = event.text or planning.error
         except Exception as exc:  # noqa: BLE001 - a planning call that fails
             # costs latency, not the turn.
             planning.error = str(exc)
@@ -657,13 +664,17 @@ async def _plan_with_failover(configurable, agent, model, effort, writer, tracer
 
                     if results is None:
                         plan = await _plan_turn(
-                            adapter, prompt, tracer=tracer, trace=trace, on_event=saw_output
+                            adapter, prompt, tracer=tracer, trace=trace, on_event=saw_output,
+                            usage={"tracker": configurable.get("usage_tracker"), "agent": rung.agent,
+                                   "workspace_id": configurable.get("thread_id"), "model": rung_model},
                         )
                     else:
                         plan = await _replan_turn(
                             adapter, prompt, results, existing_ids,
                             tracer=tracer, trace=trace, round_index=round_index,
                             on_event=saw_output,
+                            usage={"tracker": configurable.get("usage_tracker"), "agent": rung.agent,
+                                   "workspace_id": configurable.get("thread_id"), "model": rung_model},
                         )
             except asyncio.TimeoutError:
                 with contextlib.suppress(Exception):
@@ -772,6 +783,7 @@ async def _stream_turn(
     usage_tracker=None,
     timeline=None,
     native_agents=None,
+    workspace_id=None, task_id=None,
 ) -> _TurnOutcome:
     """Runs one attempt, streaming its events to the client.
 
@@ -786,136 +798,139 @@ async def _stream_turn(
     answer is still worth showing."""
     saw_result = False
     try:
-        async for event in adapter.run_stream(prompt, session_id=session_id):
-            if event.type in ("tool", "subagent"):
-                outcome.used_tools = True
-            if event.type == "result" and event.session_id:
-                outcome.session_id = event.session_id
-            if event.type == "text":
-                outcome.response_text += event.text
-            if event.type == "result":
-                saw_result = True
-                outcome.cost_usd = event.cost_usd
-                if event.is_error:
-                    if event.text or not outcome.error_text:
-                        outcome.error_text = event.text or "CLI reported a failed turn"
-                # `is_error` is not always set for this: a plan that cannot pay
-                # for the model answers "Fable 5 requires usage credits…" as a
-                # perfectly successful result whose entire content is that
-                # sentence. A reply that is *only* a limit message is a limit
-                # message.
-                whole_reply = outcome.response_text.strip() in ("", event.text.strip())
-                looks_like_failure = (
-                    is_recoverable_failure(event.text) if event.is_error else
-                    whole_reply and is_usage_limit_notice(event.text)
-                )
-                if looks_like_failure:
-                    outcome.usage_limited = is_usage_limit(event.text)
-                    outcome.error_text = event.text
-            if event.type == "error":
-                # Never clobber a real message with an empty one: the CLI can
-                # follow a "requires usage credits" result with a bare non-zero
-                # exit whose stderr is empty, and overwriting the reason made
-                # the turn look like it had not failed at all.
-                if (event.text and not is_recoverable_failure(outcome.error_text)) or not outcome.error_text:
-                    outcome.error_text = event.text or "CLI exited with an error"
-                if is_usage_limit(event.text):
+        async with metered_stream(adapter, prompt, session_id=session_id, tracker=usage_tracker, agent=agent,
+                                  workspace_id=workspace_id, task_id=task_id,
+                                  model=getattr(adapter, "model", None), kind="lead") as events:
+            async for event in events:
+                if event.type in ("tool", "subagent"):
+                    outcome.used_tools = True
+                if event.type == "result" and event.session_id:
+                    outcome.session_id = event.session_id
+                if event.type == "text":
+                    outcome.response_text += event.text
+                if event.type == "result":
+                    saw_result = True
+                    outcome.cost_usd = event.cost_usd if event.cost_usd is not None else outcome.cost_usd
+                    if event.is_error:
+                        if event.text or not outcome.error_text:
+                            outcome.error_text = event.text or "CLI reported a failed turn"
+                    # `is_error` is not always set for this: a plan that cannot pay
+                    # for the model answers "Fable 5 requires usage credits…" as a
+                    # perfectly successful result whose entire content is that
+                    # sentence. A reply that is *only* a limit message is a limit
+                    # message.
+                    whole_reply = outcome.response_text.strip() in ("", event.text.strip())
+                    looks_like_failure = (
+                        is_recoverable_failure(event.text) if event.is_error else
+                        whole_reply and is_usage_limit_notice(event.text)
+                    )
+                    if looks_like_failure:
+                        outcome.usage_limited = is_usage_limit(event.text)
+                        outcome.error_text = event.text
+                if event.type == "error":
+                    # Never clobber a real message with an empty one: the CLI can
+                    # follow a "requires usage credits" result with a bare non-zero
+                    # exit whose stderr is empty, and overwriting the reason made
+                    # the turn look like it had not failed at all.
+                    if (event.text and not is_recoverable_failure(outcome.error_text)) or not outcome.error_text:
+                        outcome.error_text = event.text or "CLI exited with an error"
+                    if is_usage_limit(event.text):
+                        outcome.usage_limited = True
+                if event.type in ("usage", "result"):
+                    outcome.turn_tokens = max(outcome.turn_tokens, _tokens_from_usage(event.usage))
+                if event.type == "usage" and usage_tracker is not None:
+                    # The Claude CLI's rate_limit_event carries the provider's own
+                    # utilization; taking it beats any estimate ANA could make.
+                    usage_tracker.record_reported(agent, event.usage)
+                if event.type == "usage" and rate_limit_exceeded(
+                    event.usage, rate_limit_utilization
+                ):
+                    # The Claude CLI reports window utilization before it starts
+                    # refusing; treating "at the cap" as a limit hit is what makes
+                    # the breaker preemptive rather than purely reactive.
                     outcome.usage_limited = True
-            if event.type in ("usage", "result"):
-                outcome.turn_tokens += _tokens_from_usage(event.usage)
-            if event.type == "usage" and usage_tracker is not None:
-                # The Claude CLI's rate_limit_event carries the provider's own
-                # utilization; taking it beats any estimate ANA could make.
-                usage_tracker.record_reported(agent, event.usage)
-            if event.type == "usage" and rate_limit_exceeded(
-                event.usage, rate_limit_utilization
-            ):
-                # The Claude CLI reports window utilization before it starts
-                # refusing; treating "at the cap" as a limit hit is what makes
-                # the breaker preemptive rather than purely reactive.
-                outcome.usage_limited = True
 
-            if event.type == "text":
-                if timeline is not None:
-                    timeline.append_text(event.text)
-                writer({"type": event.type, "text": event.text})
-                continue
-            if event.type == "reasoning":
-                if timeline is not None:
-                    timeline.append_reasoning(event.text)
-                writer(
-                    {
-                        "type": "reasoning",
-                        "text": event.text,
-                        "session_id": event.session_id,
-                        "is_error": False,
-                        "agent": agent,
-                    }
-                )
-                continue
-            if event.type == "model":
-                outcome.model = event.text
-                writer(
-                    {
-                        "type": "model",
-                        "text": event.text,
-                        "session_id": event.session_id,
-                        "is_error": False,
-                        "agent": agent,
-                    }
-                )
-                continue
-            if event.type == "error":
-                continue  # held back until the caller knows whether it retries
+                if event.type == "text":
+                    if timeline is not None:
+                        timeline.append_text(event.text)
+                    writer({"type": event.type, "text": event.text})
+                    continue
+                if event.type == "reasoning":
+                    if timeline is not None:
+                        timeline.append_reasoning(event.text)
+                    writer(
+                        {
+                            "type": "reasoning",
+                            "text": event.text,
+                            "session_id": event.session_id,
+                            "is_error": False,
+                            "agent": agent,
+                        }
+                    )
+                    continue
+                if event.type == "model":
+                    outcome.model = event.text
+                    writer(
+                        {
+                            "type": "model",
+                            "text": event.text,
+                            "session_id": event.session_id,
+                            "is_error": False,
+                            "agent": agent,
+                        }
+                    )
+                    continue
+                if event.type == "error":
+                    continue  # held back until the caller knows whether it retries
 
-            if event.type == "tool" and event.raw and event.raw.get("tool"):
-                # A call the CLI ran itself, for the CLIs ANA's gate cannot
-                # hook (Cursor, OpenCode). Same frame and same transcript
-                # block as a gate-screened call, with `decided_by` saying which
-                # of the two it was.
-                tool = event.raw["tool"]
-                if timeline is not None:
-                    timeline.append_tool(tool)
-                writer(
-                    {
-                        "type": "tool",
-                        "text": "",
-                        "session_id": event.session_id,
-                        "is_error": False,
-                        "agent": agent,
-                        "tool": tool,
-                    }
-                )
-                continue
+                if event.type == "tool" and event.raw and event.raw.get("tool"):
+                    # A call the CLI ran itself, for the CLIs ANA's gate cannot
+                    # hook (Cursor, OpenCode). Same frame and same transcript
+                    # block as a gate-screened call, with `decided_by` saying which
+                    # of the two it was.
+                    tool = event.raw["tool"]
+                    if timeline is not None:
+                        timeline.append_tool(tool)
+                    writer(
+                        {
+                            "type": "tool",
+                            "text": "",
+                            "session_id": event.session_id,
+                            "is_error": False,
+                            "agent": agent,
+                            "tool": tool,
+                        }
+                    )
+                    continue
 
-            if event.type == "subagent" and event.raw and event.raw.get("task"):
-                task = event.raw["task"]
-                if native_agents is not None:
-                    native_agents[task["id"]] = dict(task)
-                writer({"type": "subagent", "text": "", "session_id": event.session_id,
-                        "is_error": False, "agent": agent, "task": task})
-                continue
+                if event.type == "subagent" and event.raw and event.raw.get("task"):
+                    task = event.raw["task"]
+                    if native_agents is not None:
+                        native_agents[task["id"]] = dict(task)
+                    writer({"type": "subagent", "text": "", "session_id": event.session_id,
+                            "is_error": False, "agent": agent, "task": task})
+                    continue
 
-            payload = {
-                "type": event.type,
-                "text": event.text,
-                "session_id": event.session_id,
-                "is_error": event.is_error,
-                # Which CLI produced this turn, so the UI can label
-                # the reply and mark where a handoff happened.
-                "agent": agent,
-            }
-            if event.usage:
-                payload["usage"] = event.usage
-            if event.type == "result":
-                payload["cost_usd"] = outcome.cost_usd
-                payload["total_cost_usd"] = base_cost_usd + (outcome.cost_usd or 0.0)
-                payload["turn_tokens"] = outcome.turn_tokens
-                payload["total_tokens"] = base_tokens + outcome.turn_tokens
-                # Held, not written: see _TurnOutcome.result_payload.
-                outcome.result_payload = payload
-                continue
-            writer(payload)
+                payload = {
+                    "type": event.type,
+                    "text": event.text,
+                    "session_id": event.session_id,
+                    "is_error": event.is_error,
+                    # Which CLI produced this turn, so the UI can label
+                    # the reply and mark where a handoff happened.
+                    "agent": agent,
+                }
+                if event.usage:
+                    payload["usage"] = event.usage
+                if event.type == "result":
+                    payload["cost_usd"] = outcome.cost_usd
+                    payload["total_cost_usd"] = base_cost_usd + (outcome.cost_usd or 0.0)
+                    payload["turn_tokens"] = outcome.turn_tokens
+                    payload["total_tokens"] = base_tokens + outcome.turn_tokens
+                    # Held, not written: see _TurnOutcome.result_payload.
+                    outcome.result_payload = payload
+                    continue
+                writer(payload)
         if not saw_result and not outcome.response_text and not outcome.error_text:
             outcome.error_text = "the CLI ended without producing an answer"
     except Exception as exc:  # noqa: BLE001 - a raised failure is still a turn
@@ -1354,6 +1369,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                         task, prompt, base_prompt, cwd, worker_routes, worker_factory, writer,
                         card=card, tracker=activity, secrets=secrets,
                         checkout=checkout if isolated_checkout is not None else None,
+                        usage_tracker=usage_tracker, workspace_id=thread_id,
                     )
                     prepared = run.extras.get("preparation", {})
                     if isolated_checkout is not None and not prepared and not run.failed and not run.error:
@@ -1711,6 +1727,7 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                         usage_tracker=usage_tracker,
                         timeline=configurable.get("timeline"),
                         native_agents=configurable.get("native_agents"),
+                        workspace_id=thread_id,
                     )
                 error = (outcome.error_text or str(outcome.caught_exc or "")).lower()
                 if (
@@ -1919,19 +1936,6 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
             if cancelled
             else ("error" if (caught_exc is not None or for_error_text) else "ok")
         )
-        if usage_tracker is not None:
-            # Estimated side of the status bar: what ANA has actually spent in
-            # the rolling windows, per agent.
-            # Preserve any CLI-reported cost alongside token accounting.
-            usage_tracker.record_tokens(
-                used_rung.agent, turn_tokens, usd=float(cost_usd or 0.0)
-            )
-            for result in results:
-                usage_tracker.record_tokens(
-                    result.agent or result.task.agent,
-                    result.tokens,
-                    usd=float(getattr(result, "cost_usd", 0.0) or 0.0),
-                )
         record_turn(
             used_rung.agent,
             outcome=outcome_label,

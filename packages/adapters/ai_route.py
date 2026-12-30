@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from contextlib import aclosing
 from typing import AsyncIterator, Optional
 from urllib.request import Request, urlopen
 
@@ -30,15 +31,17 @@ class AiRouteAdapter(OpenCodeAdapter):
     async def run_stream(
         self, prompt: str, session_id: Optional[str] = None
     ) -> AsyncIterator[AdapterEvent]:
-        async for event in super().run_stream(prompt, session_id):
-            if event.type == "error" and "model_not_in_plan" in (
-                event.text + repr(event.raw or {})
-            ):
-                _models_cache.clear()
-            if event.type == "result":
-                # AI Route bills in credits, not the local OpenCode price table.
-                event.cost_usd = None
-            yield event
+        async with aclosing(super().run_stream(prompt, session_id)) as events:
+            async for event in events:
+                if event.type == "error" and "model_not_in_plan" in (
+                    event.text + repr(event.raw or {})
+                ):
+                    _models_cache.clear()
+                if event.type in ("usage", "result"):
+                    # AI Route bills in credits, not the local OpenCode price table.
+                    event.cost_usd = None
+                    event.cost_complete = False
+                yield event
 
 
 def base_url() -> str:

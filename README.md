@@ -36,7 +36,8 @@ docker compose up
 - 웹 UI: http://localhost:3005
 - API: http://localhost:8100 — `GET /healthz`, `GET/POST /workspaces`,
   `GET /threads/{id}/turns` (새로고침 시 대화 기록), `GET /audit`
-  (거버넌스 로그), `GET /usage` (한도 윈도), `GET /secrets`,
+  (거버넌스 로그), `GET /usage` (한도 윈도), `GET /usage/report` (에이전트별 월간 집계·예산),
+  `GET /secrets`,
   `POST /gate/tool-call` (CLI의 훅이 호출), `WS /ws/chat?workspace=<id>`
 
 포트가 흔히 쓰는 3000 / 8000 / 5432가 아니라 3005 / 8100 / 15432인 이유는 이
@@ -49,6 +50,13 @@ docker compose up
 도구를 쓰지 않는 짧은 프롬프트를 한 번 실행해 수집합니다. 수백 토큰 정도이며 다른
 턴과 똑같이 기록됩니다. 어느 한쪽을 갱신하지 못하면 오래된 숫자를 새것처럼 남겨두지
 않고, 토스트로 어느 쪽이 왜 실패했는지 알려줍니다.
+
+에이전트별 **월간(UTC 달력 월) 사용량 집계와 예산**은 `설정 → 사용량`에서 확인하고
+지정합니다. 리드·계획·워커·위임·읽기 전용 실행의 토큰과 비용을 작업 ID와 함께
+`$ANA_STATE_DIR/agent-usage.sqlite3`에 기록하며, 새 실행 전에 예산을 검사합니다.
+보고가 없거나 일부만 보고된 비용은 0으로 채우지 않고 미확인으로 남겨 차단 사유를
+한국어로 보여줍니다. 자세한 집행 규칙과 API는 [에이전트별 월간 사용량·예산 문서](docs/agent-usage-budgets.md)를
+참고하세요.
 
 두 CLI는 서버 컨테이너 안에서 실행되며, Compose가 읽기-쓰기로 마운트한 호스트
 설정 `~/.claude`와 `~/.codex`로 인증합니다. 먼저 호스트에서 로그인하세요

@@ -13,6 +13,7 @@ import { notify } from "@/lib/notify";
 import { PageShell } from "@/components/page-shell";
 import { RoutingEditor } from "@/components/routing-editor";
 import { UsageEstimateEditor } from "@/components/usage-estimate-editor";
+import { UsageBudgetEditor } from "@/components/usage-budget-editor";
 import { CapabilityPanel } from "@/components/capability-panel";
 import { GovernanceMode } from "@/components/governance-mode";
 import { AgentSwitches } from "@/components/agent-switches";
@@ -130,8 +131,9 @@ export default function SettingsPage() {
           </Button>
         </TabsContent>
 
-        <TabsContent value="usage">
+        <TabsContent value="usage" className="space-y-8">
           <UsageEstimateEditor />
+          <UsageBudgetEditor />
         </TabsContent>
 
         <TabsContent value="capabilities">
