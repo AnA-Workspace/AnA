@@ -58,11 +58,13 @@ function isAgentChoice(agent: string | undefined): agent is AgentChoice {
 }
 
 export function Composer({
-  ref, sessionId, preferredAgent, connectionVersion, onRoutingTier, onSubmit,
+  ref, sessionId, workspaceId, preferredAgent, connectionVersion, onRoutingTier, onSubmit,
   onCancel, streaming, connected, placeholder, context,
 }: {
   ref?: Ref<ComposerHandle>;
   sessionId: string;
+  /** The checkout the explorer shows, which several conversations can share. */
+  workspaceId: string;
   preferredAgent: AgentChoice;
   connectionVersion: number;
   onRoutingTier: (tier: string) => void;
@@ -283,6 +285,7 @@ export function Composer({
           busy={streaming}
           onSend={submit}
           onStop={onCancel}
+          pathDropWorkspace={workspaceId}
           onAttach={pickFile}
           onDictate={RecognitionClass ? dictate : undefined}
           onCancelDictate={() => {

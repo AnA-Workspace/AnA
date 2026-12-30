@@ -11,6 +11,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useTabs } from "@/components/tabs";
 import { FileTypeIcon, FolderTypeIcon } from "@/components/file-type-icon";
 import { fetchWorkspaceFiles, fetchWorkspaceGitHistory, type GitCommit, type WorkspaceFileEntry, type WorkspaceFileListing } from "@/lib/api";
+import { endFileDrag, fileDragType, startFileDrag } from "@/lib/file-drag";
 import { fileHref } from "@/lib/workspace-routes";
 import { cn } from "@/lib/utils";
 import { listenForWorkspaceChanges, publishWorkspaceChange } from "@/lib/workspace-changes";
@@ -148,7 +149,13 @@ function Folder({ workspaceId, listing, depth = 0, revision, onOpenFile, entry, 
         if (child.directory) return <Folder key={child.path} workspaceId={workspaceId} depth={depth + 1}
           revision={revision} onOpenFile={onOpenFile} entry={child} expanded={expanded} toggleFolder={toggleFolder} />;
         const status = gitLabel(child.git_status);
-        return <button key={child.path} type="button"
+        return <button key={child.path} type="button" draggable
+          onDragStart={(event) => {
+            event.dataTransfer.setData(fileDragType(workspaceId), child.path);
+            event.dataTransfer.effectAllowed = "copy";
+            startFileDrag(workspaceId, child.path, event.currentTarget);
+          }}
+          onDragEnd={endFileDrag}
           onClick={() => { openTab(fileHref(workspaceId, child.path), { title: child.name, detail: child.path }); onOpenFile(); }}
           title={fileTitle(child)}
           className={cn("workbench-touch flex h-8 w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-left text-[13px] hover:bg-accent",

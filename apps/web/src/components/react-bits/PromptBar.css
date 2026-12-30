@@ -660,6 +660,11 @@
   border: 1px solid var(--border);
 }
 
+.prompt-bar--ana .prompt-bar__field[data-dropping] {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
 .prompt-bar--ana .prompt-bar__tool,
 .prompt-bar--ana .prompt-bar__pick,
 .prompt-bar--ana .prompt-bar__send {

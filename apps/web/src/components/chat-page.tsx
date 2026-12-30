@@ -700,6 +700,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
         <Composer
           key={sessionId}
           sessionId={sessionId}
+          workspaceId={workspaces?.find((item) => item.id === sessionId)?.conversation_of ?? sessionId}
           ref={composerRef}
           preferredAgent={preferredAgent}
           context={conversationContext}
