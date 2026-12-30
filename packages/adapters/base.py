@@ -22,6 +22,10 @@ class AdapterEvent:
     # Shown in the UI instead of the CLI's name: which product wrapped the call
     # matters less than which model answered.
     model: Optional[str] = None
+    # Adapters summing partial steps can report known subtotals without
+    # claiming that every step was measured. None keeps legacy inference.
+    usage_complete: Optional[bool] = None
+    cost_complete: Optional[bool] = None
 
 
 # What a CLI's own tool name is called in ANA's records. The gate's rows are

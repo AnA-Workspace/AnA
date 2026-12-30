@@ -42,6 +42,22 @@ def valid_cost(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def _process_identity(pid):
+    """Linux process instance, including the boot and container PID namespace.
+
+    An unreadable identity is unknown, never evidence that an owner died.
+    The stat command name may itself contain spaces and closing parentheses.
+    """
+    try:
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        namespace = os.readlink(f'/proc/{pid}/ns/pid')
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        started = int(fields[19])  # stat field 22; fields[0] is field 3.
+        return f'{boot}:{namespace}:{started}' if boot else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 class AgentUsage:
     def __init__(self, path: Path):
         self.path = path
@@ -65,6 +81,8 @@ class AgentUsage:
             columns = {row[1] for row in db.execute("PRAGMA table_info(agent_run)")}
             if "acknowledged" not in columns:
                 db.execute("ALTER TABLE agent_run ADD COLUMN acknowledged INTEGER NOT NULL DEFAULT 0")
+            if "process_identity" not in columns:
+                db.execute("ALTER TABLE agent_run ADD COLUMN process_identity TEXT")
             db.execute("INSERT OR IGNORE INTO usage_meta VALUES ('tracking_since', ?)", (time.time(),))
             self._reap_dead(db)
 
@@ -72,14 +90,21 @@ class AgentUsage:
     def _reap_dead(db):
         # A dead process cannot finish its reservations. Keep its partial
         # measurements and uncertainty instead of resetting spend to zero.
-        for row in db.execute("SELECT DISTINCT pid FROM agent_run WHERE state='running'"):
+        for row in db.execute("SELECT DISTINCT pid,process_identity FROM agent_run WHERE state='running'").fetchall():
+            dead = False
             try:
-                os.kill(row[0], 0)
+                os.kill(row['pid'], 0)
             except ProcessLookupError:
-                db.execute("UPDATE agent_run SET state='interrupted', ended=? WHERE state='running' AND pid=?",
-                           (time.time(), row[0]))
+                dead = True
             except PermissionError:
                 pass
+            identity = _process_identity(row['pid']) if not dead else None
+            if dead or (row['process_identity'] is not None and identity is not None
+                        and row['process_identity'] != identity):
+                db.execute("""UPDATE agent_run SET state='interrupted', ended=?,
+                    tokens_complete=0,usd_complete=0,acknowledged=0
+                    WHERE state='running' AND pid=? AND process_identity IS ?""",
+                           (time.time(), row['pid'], row['process_identity']))
 
     @contextmanager
     def connect(self):
@@ -154,15 +179,16 @@ class AgentUsage:
             if reason:
                 raise AgentBudgetExceeded(reason)
             db.execute("""INSERT INTO agent_run
-                (id,agent,task_id,workspace_id,model,kind,started,state,pid)
-                VALUES (?,?,?,?,?,?,?,'running',?)""",
-                       (run_id, agent, task_id, workspace_id, model, kind, now, os.getpid()))
+                (id,agent,task_id,workspace_id,model,kind,started,state,pid,process_identity)
+                VALUES (?,?,?,?,?,?,?,'running',?,?)""",
+                       (run_id, agent, task_id, workspace_id, model, kind, now, os.getpid(),
+                        _process_identity(os.getpid())))
         return run_id
 
     def update(self, run_id, tokens, usd, tokens_complete, usd_complete, *, state="running", model=None):
         with self.connect() as db:
             db.execute("""UPDATE agent_run SET tokens=?,usd=?,tokens_complete=?,usd_complete=?,
-                state=?,ended=?,model=COALESCE(?,model) WHERE id=?""",
+                state=?,ended=?,model=COALESCE(?,model) WHERE id=? AND state='running'""",
                        (tokens, usd, tokens_complete, usd_complete, state,
                         None if state == "running" else time.time(), model, run_id))
 
@@ -221,6 +247,8 @@ class UsageRun:
         self.id = self.store.start(agent, **scope) if self.store else None
         self.tokens = self.usd = None
         self.complete = False
+        self.usd_complete = False
+        self._additive_tokens_complete = self._additive_usd_complete = True
         self.result = False
         self.failed = False
         self.finished = False
@@ -232,13 +260,19 @@ class UsageRun:
                 self.model = event.model
             return
         tokens, complete = token_measurement(event.usage)
+        if getattr(event, 'usage_complete', None) is not None:
+            complete = complete and event.usage_complete
         # Normalized adapter usage describes a run total; result may repeat
         # the usage frame. Cache breakdown is never added to the input total.
-        if tokens is not None:
-            self.tokens = max(self.tokens or 0, tokens)
-            self.complete = self.complete or complete
-        if valid_cost(event.cost_usd):
+        if tokens is not None and (self.tokens is None or tokens >= self.tokens):
+            self.tokens, self.complete = tokens, complete
+        elif getattr(event, 'usage_complete', None) is False:
+            self.complete = False
+        if valid_cost(event.cost_usd) and (self.usd is None or event.cost_usd >= self.usd):
             self.usd = float(event.cost_usd)
+            self.usd_complete = getattr(event, 'cost_complete', None) is not False
+        elif getattr(event, 'cost_complete', None) is False:
+            self.usd_complete = False
         if getattr(event, "model", None):
             self.model = event.model
         self.result |= event.type == 'result'
@@ -249,15 +283,18 @@ class UsageRun:
         """Additive measurements across independent requests in one run."""
         if tokens is not None:
             self.tokens = (self.tokens or 0) + tokens
-            self.complete = self.complete or complete
+        self._additive_tokens_complete &= tokens is not None and complete
+        self.complete = self._additive_tokens_complete
         if valid_cost(usd):
             self.usd = (self.usd or 0.0) + float(usd)
+        self._additive_usd_complete &= valid_cost(usd)
+        self.usd_complete = self._additive_usd_complete
         self.save()
 
     def save(self, state="running"):
         if self.store:
             self.store.update(self.id, self.tokens, self.usd, self.complete and self.result,
-                              self.usd is not None and self.result, state=state, model=self.model)
+                              self.usd_complete and self.result, state=state, model=self.model)
 
     def finish(self, interrupted=False):
         if self.finished:
@@ -295,9 +332,10 @@ def usage_run(tracker, agent, **scope):
 async def metered_stream(adapter, prompt, *, tracker=None, agent, session_id=None, **scope):
     with usage_run(tracker, agent, **scope) as measurement:
         async def events():
-            async for event in adapter.run_stream(prompt, session_id=session_id):
-                measurement.observe(event)
-                yield event
+            async with aclosing(adapter.run_stream(prompt, session_id=session_id)) as frames:
+                async for event in frames:
+                    measurement.observe(event)
+                    yield event
         async with aclosing(events()) as stream:
             yield stream
         # A consumer that breaks out early leaves an unfinished attempt: keep

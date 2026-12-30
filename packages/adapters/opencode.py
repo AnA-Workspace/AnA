@@ -53,6 +53,7 @@ containers are on.
 """
 import asyncio
 import json
+import math
 import os
 import signal
 from functools import lru_cache
@@ -76,19 +77,18 @@ def opencode_available(executable: Optional[str] = None) -> bool:
 def _tokens_from_step(part: dict) -> dict[str, int]:
     """One `step-finish` part's token counts, under the snake_case names the
     rest of ANA already stores for Claude/Codex/Kimi/Cursor turns."""
-    tokens = part.get("tokens") or {}
-    cache = tokens.get("cache") or {}
-
-    def _int(value) -> int:
-        return int(value) if isinstance(value, (int, float)) else 0
-
-    return {
-        "input_tokens": _int(tokens.get("input")),
-        "output_tokens": _int(tokens.get("output")),
-        "reasoning_tokens": _int(tokens.get("reasoning")),
-        "cache_read_input_tokens": _int(cache.get("read")),
-        "cache_creation_input_tokens": _int(cache.get("write")),
+    tokens = part.get("tokens")
+    tokens = tokens if isinstance(tokens, dict) else {}
+    cache = tokens.get("cache")
+    cache = cache if isinstance(cache, dict) else {}
+    values = {
+        "input_tokens": tokens.get("input"),
+        "output_tokens": tokens.get("output"),
+        "reasoning_tokens": tokens.get("reasoning"),
+        "cache_read_input_tokens": cache.get("read"),
+        "cache_creation_input_tokens": cache.get("write"),
     }
+    return {key: value for key, value in values.items() if type(value) is int and value >= 0}
 
 
 def _error_message(error) -> str:
@@ -176,25 +176,27 @@ class OpenCodeAdapter(AgentAdapter):
     ) -> AsyncIterator[AdapterEvent]:
         attempt = self._run_once(prompt, session_id)
         try:
-            first = await anext(attempt)
-        except StopAsyncIteration:
-            return
-        if (
-            session_id
-            and first.type == "error"
-            and first.raw is None
-            and "session not found" in first.text.lower()
-        ):
-            # OpenCode's session store can be replaced while ANA still holds
-            # the old id. Its CLI rejects --session before producing any
-            # events, so a fresh run is safe and can save the new id.
-            await attempt.aclose()
-            async for event in self._run_once(prompt, None):
+            try:
+                first = await anext(attempt)
+            except StopAsyncIteration:
+                return
+            if (
+                session_id
+                and first.type == "error"
+                and first.raw is None
+                and "session not found" in first.text.lower()
+            ):
+                # The missing session failed before any model execution.
+                await attempt.aclose()
+                await self.terminate()
+                attempt = self._run_once(prompt, None)
+            else:
+                yield first
+            async for event in attempt:
                 yield event
-            return
-        yield first
-        async for event in attempt:
-            yield event
+        finally:
+            await attempt.aclose()
+            await self.terminate()
 
     async def _run_once(
         self, prompt: str, session_id: Optional[str]
@@ -236,14 +238,9 @@ class OpenCodeAdapter(AgentAdapter):
         # There is no result event, so the turn's answer and its cost are
         # accumulated as the stream goes by.
         answer: list[str] = []
-        totals = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "reasoning_tokens": 0,
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 0,
-        }
-        cost_usd = 0.0
+        totals = {}
+        cost_usd = None
+        tokens_complete = cost_complete = True
         steps = 0
         # How much of each text/reasoning part has already been sent. The CLI
         # emits a part once its `time.end` is set, but a part is identified by
@@ -307,11 +304,22 @@ class OpenCodeAdapter(AgentAdapter):
 
             if event_type == "step_finish":
                 steps += 1
-                for key, value in _tokens_from_step(part).items():
-                    totals[key] += value
+                measured = _tokens_from_step(part)
+                tokens_complete &= "input_tokens" in measured and "output_tokens" in measured
+                for key, value in measured.items():
+                    totals[key] = totals.get(key, 0) + value
                 step_cost = part.get("cost")
-                if isinstance(step_cost, (int, float)):
-                    cost_usd += float(step_cost)
+                if type(step_cost) in (int, float) and math.isfinite(step_cost) and step_cost >= 0:
+                    cost_usd = (cost_usd or 0.0) + float(step_cost)
+                else:
+                    cost_complete = False
+                # Persist known subtotals even if a later step is interrupted.
+                # The result repeats this cumulative frame, never adds to it.
+                yield AdapterEvent(
+                    type="usage", session_id=resolved_session_id,
+                    usage=dict(totals) or None, cost_usd=cost_usd,
+                    usage_complete=tokens_complete, cost_complete=cost_complete,
+                )
                 if part.get("reason") == "stop":
                     # The model has finished. A standalone server or its MCP
                     # children can keep the pipes open after this event; EOF
@@ -319,14 +327,13 @@ class OpenCodeAdapter(AgentAdapter):
                     if stderr_task is not None:
                         stderr_task.cancel()
                         await asyncio.gather(stderr_task, return_exceptions=True)
-                    try:
-                        yield AdapterEvent(
-                            type="result", text="".join(answer),
-                            session_id=resolved_session_id, is_error=failed,
-                            usage=dict(totals), cost_usd=cost_usd,
-                        )
-                    finally:
-                        await self.terminate()
+                    yield AdapterEvent(
+                        type="result", text="".join(answer),
+                        session_id=resolved_session_id, is_error=failed,
+                        usage=dict(totals) or None, cost_usd=cost_usd,
+                        usage_complete=tokens_complete and not failed,
+                        cost_complete=cost_complete and not failed,
+                    )
                     return
                 continue
 
@@ -393,8 +400,10 @@ class OpenCodeAdapter(AgentAdapter):
             is_error=failed,
             # No step means no measurement: an empty usage dict would be read
             # as "this turn cost nothing", which is a different claim.
-            usage=dict(totals) if steps else None,
-            cost_usd=cost_usd if steps else None,
+            usage=dict(totals) or None,
+            cost_usd=cost_usd,
+            usage_complete=tokens_complete and steps > 0 and not failed,
+            cost_complete=cost_complete and steps > 0 and not failed,
         )
 
     async def terminate(self) -> None:

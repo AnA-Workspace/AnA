@@ -5,11 +5,15 @@ directory from conftest. Provider calls and CLI subprocesses are replaced with
 in-memory adapters so nothing here launches an agent or touches a live service.
 """
 import asyncio
+import json
 import math
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,8 +21,12 @@ from fastapi import HTTPException
 
 from apps.server.app import delegation, graph, main, read_only
 from packages.adapters.base import AdapterEvent, AgentAdapter
+from packages.adapters.ai_route import AiRouteAdapter
+from packages.adapters.opencode import OpenCodeAdapter
+from packages.observability import agent_usage
 from packages.observability.agent_usage import (
     AgentBudgetExceeded,
+    AgentUsage,
     metered_stream,
     token_measurement,
     usage_run,
@@ -170,6 +178,164 @@ def test_usage_run_works_with_legacy_test_double():
     assert fake.calls == [("claude", 42, 0.05)]
 
 
+@pytest.mark.parametrize("partial", [None, {"input_tokens": 5}])
+@pytest.mark.parametrize("partial_first", [False, True])
+async def test_responses_missing_round_keeps_subtotal_partial_until_ack(monkeypatch, partial, partial_first):
+    tracker = UsageTracker()
+    tracker.accounting.set_budget("codex", tokens=100, usd=None)
+    usages = [partial, {"total_tokens": 18}] if partial_first else [{"total_tokens": 18}, partial]
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        index = calls
+        calls += 1
+        output = ([{"type": "function_call", "name": "read_file", "arguments": "{}", "call_id": "c"}]
+                  if index == 0 else [{"type": "message", "content": [{"type": "output_text", "text": "finding"}]}])
+        return httpx.Response(200, json={"status": "completed", "usage": usages[index], "output": output})
+
+    monkeypatch.setattr(read_only, "AsyncClient",
+                        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(read_only.repo_reader, "call", AsyncMock(return_value="evidence"))
+    with usage_run(tracker, "codex", kind="read_only") as measurement:
+        await read_only._investigate(
+            SimpleNamespace(model="m", effort=None), "test", SimpleNamespace(commit="snapshot"),
+            "reviewer", "inspect", (), lambda s: s, lambda _: asyncio.sleep(0), measurement,
+        )
+        measurement.result = True
+    assert calls == 2
+    run = tracker.accounting.report()["runs"][0]
+    assert run["tokens"] == 18 + (5 if partial else 0)
+    assert run["tokens_complete"] == 0 and run["usd"] is None
+    with pytest.raises(AgentBudgetExceeded, match="토큰 보고가 미확인"):
+        tracker.accounting.start("codex")
+    assert tracker.accounting.acknowledge_incomplete("codex") == 1
+    assert tracker.accounting.report()["agents"]["codex"]["blocked_reason"] is None
+
+
+@pytest.mark.parametrize("missing_first", [False, True])
+def test_additive_cost_preserves_known_subtotal_and_missing_round(missing_first):
+    tracker = UsageTracker()
+    with usage_run(tracker, "opencode") as measurement:
+        for cost in ([None, 0.1] if missing_first else [0.1, None]):
+            measurement.add_usage(tokens=0, usd=cost, complete=True)
+        measurement.result = True
+    run = tracker.accounting.report()["runs"][0]
+    assert run["tokens"] == 0 and run["tokens_complete"] == 1
+    assert run["usd"] == 0.1 and run["usd_complete"] == 0
+
+
+@pytest.mark.parametrize("partial_first", [False, True])
+@pytest.mark.parametrize("explicit_marker", [False, True])
+def test_larger_partial_cumulative_report_cannot_inherit_smaller_complete(partial_first, explicit_marker):
+    tracker = UsageTracker()
+    complete = usage_event(10, cost_usd=0.01, event_type="usage")
+    partial = AdapterEvent(
+        type="usage", usage={"input_tokens": 20} if not explicit_marker else {"input_tokens": 15, "output_tokens": 5},
+        usage_complete=False if explicit_marker else None, cost_usd=0.02, cost_complete=False,
+    )
+    with usage_run(tracker, "opencode") as measurement:
+        for event in ([partial, complete] if partial_first else [complete, partial]):
+            measurement.observe(event)
+        measurement.observe(AdapterEvent(type="result"))
+    run = tracker.accounting.report()["runs"][0]
+    assert (run["tokens"], run["tokens_complete"], run["usd"], run["usd_complete"]) == (20, 0, 0.02, 0)
+    tracker.accounting.set_budget("opencode", tokens=100, usd=None)
+    with pytest.raises(AgentBudgetExceeded, match="토큰 보고가 미확인"):
+        tracker.accounting.start("opencode")
+
+
+def mock_opencode_process(monkeypatch, parts, *, returncode=0):
+    """Exercise real normalization with in-memory pipes; never start a CLI."""
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(("\n".join(json.dumps({"type": "step_finish", "part": part}) for part in parts) + "\n").encode())
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    process = SimpleNamespace(
+        stdin=SimpleNamespace(write=lambda _: None, close=lambda: None),
+        stdout=stdout, stderr=stderr, wait=AsyncMock(return_value=returncode),
+    )
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(OpenCodeAdapter, "terminate", AsyncMock())
+    return spawn
+
+
+@pytest.mark.parametrize("partial_first", [False, True])
+@pytest.mark.parametrize("partial", [{}, {"tokens": {"input": 5}, "cost": 0.01}])
+async def test_real_opencode_partial_steps_reach_ledger_and_block_both_budgets(monkeypatch, tmp_path, partial_first, partial):
+    complete = {"tokens": {"input": 10, "output": 2}, "cost": 0.02}
+    parts = [partial, complete] if partial_first else [complete, partial]
+    # Copy: pytest parameters are reused across cases.
+    parts = [dict(part, reason="stop" if i == 1 else "tool-calls") for i, part in enumerate(parts)]
+    spawn = mock_opencode_process(monkeypatch, parts)
+    tracker = UsageTracker()
+    adapter = OpenCodeAdapter(str(tmp_path), {})
+    async with metered_stream(adapter, "test", tracker=tracker, agent="opencode") as events:
+        [event async for event in events]
+    spawn.assert_awaited_once()
+    run = tracker.accounting.report()["runs"][0]
+    assert run["tokens"] == 12 + (5 if partial else 0)
+    assert run["tokens_complete"] == 0
+    assert run["usd"] == pytest.approx(0.03 if partial else 0.02)
+    assert run["usd_complete"] == bool(partial)
+    for tokens, usd, label in [(100, None, "토큰"), (None, 1.0, "USD")]:
+        tracker.accounting.set_budget("opencode", tokens=tokens, usd=usd)
+        if label == "USD" and partial:
+            assert tracker.accounting.report()["agents"]["opencode"]["blocked_reason"] is None
+        else:
+            with pytest.raises(AgentBudgetExceeded, match=f"{label} 보고가 미확인"):
+                tracker.accounting.start("opencode")
+    assert tracker.accounting.acknowledge_incomplete("opencode") == 1
+    assert tracker.accounting.report()["agents"]["opencode"]["blocked_reason"] is None
+
+
+@pytest.mark.parametrize("part, expected", [
+    ({}, (None, None, 0, 0)),
+    ({"tokens": {"input": 0, "output": 0}, "cost": 0}, (0, 0.0, 1, 1)),
+    ({"tokens": {"input": True, "output": -1}, "cost": False}, (None, None, 0, 0)),
+    ({"tokens": "bad", "cost": -1}, (None, None, 0, 0)),
+    ({"tokens": {"input": 5, "cache": "bad"}, "cost": math.nan}, (5, None, 0, 0)),
+])
+async def test_opencode_missing_invalid_and_explicit_zero_are_distinct(monkeypatch, tmp_path, part, expected):
+    mock_opencode_process(monkeypatch, [dict(part, reason="stop")])
+    tracker = UsageTracker()
+    async with metered_stream(OpenCodeAdapter(str(tmp_path), {}), "test", tracker=tracker, agent="opencode") as events:
+        [event async for event in events]
+    run = tracker.accounting.report()["runs"][0]
+    assert tuple(run[key] for key in ("tokens", "usd", "tokens_complete", "usd_complete")) == expected
+
+
+@pytest.mark.parametrize("adapter_class,agent", [(OpenCodeAdapter, "opencode"), (AiRouteAdapter, "tapie")])
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_opencode_eof_and_failure_keep_subtotals_ai_route_keeps_usd_unknown(monkeypatch, tmp_path, adapter_class, agent, exit_code):
+    mock_opencode_process(monkeypatch, [{"tokens": {"input": 10, "output": 2}, "cost": 0.01}], returncode=exit_code)
+    tracker = UsageTracker()
+    async with metered_stream(adapter_class(str(tmp_path), {}), "test", tracker=tracker, agent=agent) as events:
+        [event async for event in events]
+    run = tracker.accounting.report()["runs"][0]
+    assert run["tokens"] == 12
+    assert run["tokens_complete"] == (1 if exit_code == 0 else 0)
+    assert run["usd"] == (None if agent == "tapie" else 0.01)
+    assert run["usd_complete"] == (1 if exit_code == 0 and agent == "opencode" else 0)
+
+
+@pytest.mark.parametrize("adapter_class,agent", [(OpenCodeAdapter, "opencode"), (AiRouteAdapter, "tapie")])
+async def test_opencode_interruption_retains_step_measurement(monkeypatch, tmp_path, adapter_class, agent):
+    mock_opencode_process(monkeypatch, [{"tokens": {"input": 10, "output": 2}, "cost": 0.01}])
+    tracker = UsageTracker()
+    async with metered_stream(adapter_class(str(tmp_path), {}), "test", tracker=tracker, agent=agent) as events:
+        async for event in events:
+            assert event.type == "usage"
+            break  # Stop after a measured tool step, before the synthesized result.
+    run = tracker.accounting.report()["runs"][0]
+    assert run["state"] == "interrupted" and run["tokens"] == 12
+    assert run["usd"] == (None if agent == "tapie" else 0.01)
+    assert run["tokens_complete"] == run["usd_complete"] == 0
+    OpenCodeAdapter.terminate.assert_awaited_once()
+
+
 # --- budgets, concurrency, persistence ---------------------------------------
 
 def run_turn(tracker, agent, tokens=10, usd=0.01, *, task_id=None, **scope):
@@ -232,6 +398,102 @@ def test_concurrent_runs_are_blocked_and_dead_reservations_are_reaped():
     with usage_run(tracker, "claude", task_id="after-crash") as second:
         second.observe(usage_event(10, cost_usd=0.01))
     assert tracker.accounting.report()["agents"]["claude"]["runs"] == 3
+
+
+def test_live_process_reservation_survives_another_tracker_instance():
+    tracker = UsageTracker()
+    tracker.accounting.set_budget("claude", tokens=1000, usd=None)
+    with usage_run(tracker, "claude") as measurement:
+        measurement.observe(usage_event(20, cost_usd=0.01))
+        second = UsageTracker()
+        run = second.accounting.report()["runs"][0]
+        assert run["state"] == "running" and run["tokens_complete"] == 1
+        with second.accounting.connect() as db:
+            identity = db.execute("SELECT process_identity FROM agent_run").fetchone()[0]
+        assert identity == agent_usage._process_identity(os.getpid())
+        assert identity is not None  # Linux /proc is available in this test environment.
+        with pytest.raises(AgentBudgetExceeded, match="다른 실행이 진행 중"):
+            second.accounting.start("claude")
+    assert second.accounting.report()["runs"][0]["state"] == "done"
+    assert second.accounting.report()["agents"]["claude"]["blocked_reason"] is None
+
+
+def test_same_pid_new_process_recovers_saved_result_as_incomplete(monkeypatch):
+    monkeypatch.setattr(agent_usage, "_process_identity", lambda pid: "boot:namespace:old-start")
+    tracker = UsageTracker()
+    tracker.accounting.set_budget("claude", tokens=1000, usd=1.0)
+    with usage_run(tracker, "claude", task_id="old") as measurement:
+        measurement.observe(usage_event(20, cost_usd=0.01))
+        with tracker.accounting.connect() as db:
+            db.execute("UPDATE agent_run SET acknowledged=1 WHERE id=?", (measurement.id,))
+        # Same PID still responds to kill(0), but its Linux instance changed.
+        monkeypatch.setattr(agent_usage, "_process_identity", lambda pid: "boot:namespace:new-start")
+        restarted = UsageTracker()
+        run = restarted.accounting.report()["runs"][0]
+        assert run["state"] == "interrupted" and run["ended"] is not None
+        assert (run["tokens"], run["usd"]) == (20, 0.01)
+        assert (run["tokens_complete"], run["usd_complete"], run["acknowledged"]) == (0, 0, 0)
+        with pytest.raises(AgentBudgetExceeded, match="토큰 보고가 미확인"):
+            restarted.accounting.start("claude")
+        restarted.accounting.set_budget("claude", tokens=None, usd=1.0)
+        with pytest.raises(AgentBudgetExceeded, match="USD 보고가 미확인"):
+            restarted.accounting.start("claude")
+        assert restarted.accounting.acknowledge_incomplete("claude") == 1
+        run_turn(restarted, "claude", task_id="new")
+    # A delayed old writer must not replace a recovered state with done.
+    old = next(r for r in restarted.accounting.report()["runs"] if r["task_id"] == "old")
+    assert old["state"] == "interrupted" and old["tokens_complete"] == 0
+    assert restarted.accounting.report()["agents"]["claude"]["tokens"] == 30
+
+
+def test_legacy_rows_without_identity_are_migrated_conservatively(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE agent_run (
+            id TEXT PRIMARY KEY, agent TEXT NOT NULL, task_id TEXT, workspace_id TEXT, model TEXT,
+            kind TEXT NOT NULL, started REAL NOT NULL, ended REAL, state TEXT NOT NULL,
+            tokens INTEGER, usd REAL, tokens_complete INTEGER NOT NULL DEFAULT 0,
+            usd_complete INTEGER NOT NULL DEFAULT 0, pid INTEGER NOT NULL)""")
+        db.executemany("""INSERT INTO agent_run
+            (id,agent,kind,started,state,pid,tokens,usd,tokens_complete,usd_complete)
+            VALUES (?,'claude','lead',?,'running',?,20,0.01,1,1)""",
+                       [("live", time.time(), os.getpid()), ("dead", time.time(), 999999)])
+
+    def probe(pid, signal):
+        if pid == 999999:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "kill", probe)
+    store = AgentUsage(path)
+    runs = {r["id"]: r for r in store.report()["runs"]}
+    assert runs["live"]["state"] == "running"  # Unknown owner instance cannot be disproved.
+    assert runs["dead"]["state"] == "interrupted"
+    assert runs["dead"]["tokens"] == 20 and runs["dead"]["usd"] == 0.01
+    assert runs["dead"]["tokens_complete"] == runs["dead"]["usd_complete"] == 0
+    store.set_budget("claude", tokens=1000, usd=None)
+    with pytest.raises(AgentBudgetExceeded, match="다른 실행이 진행 중"):
+        store.start("claude")
+
+
+def test_unreadable_process_identity_keeps_live_reservation(monkeypatch):
+    tracker = UsageTracker()
+    run_id = tracker.accounting.start("claude")
+    monkeypatch.setattr(agent_usage, "_process_identity", lambda pid: None)
+    report = UsageTracker().accounting.report()
+    assert next(r for r in report["runs"] if r["id"] == run_id)["state"] == "running"
+
+
+def test_linux_process_identity_uses_boot_namespace_and_start_ticks(monkeypatch):
+    boot = "boot-uuid"
+    # stat field 2 may include both spaces and parentheses; starttime is field 22.
+    stat = "42 (worker name) extra)) S " + " ".join(["0"] * 18 + ["987654", "0"])
+
+    def read_text(path):
+        return boot if str(path).endswith("boot_id") else stat
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(os, "readlink", lambda path: "pid:[4026532000]")
+    assert agent_usage._process_identity(42) == "boot-uuid:pid:[4026532000]:987654"
 
 
 def test_monthly_period_rollover_and_restart_persistence(tmp_path, monkeypatch):
