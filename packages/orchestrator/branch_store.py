@@ -283,6 +283,10 @@ def _is_disposable_ignored_path(root: Path, relative: str) -> bool:
         allowed = True
     elif any(part in _DISPOSABLE_IGNORED_DIRS for part in parts[:-1]):
         allowed = True
+    elif ".venv" in parts[:-1]:
+        # The name alone is not proof: only a real virtualenv has this file.
+        config = root.joinpath(*parts[:parts.index(".venv") + 1], "pyvenv.cfg")
+        allowed = config.is_file() and not config.is_symlink()
     else:
         name = parts[-1]
         allowed = name in _DISPOSABLE_IGNORED_FILES or name.endswith(_DISPOSABLE_IGNORED_SUFFIXES)
