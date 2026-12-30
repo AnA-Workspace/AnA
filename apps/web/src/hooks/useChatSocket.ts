@@ -5,6 +5,7 @@ import { AGENTS, type Agent } from "@/components/ui/agent-toggle";
 import { fetchThreadHistory, type ConversationContext, type HistoryTurn, wsBase } from "@/lib/api";
 import { newId } from "@/lib/ids";
 import { withQuery } from "@/lib/urls";
+import { mergeTaskSnapshot, type TaskProgressMetadata } from "@/lib/task-progress";
 
 export type ChatEvent =
   // The backend's call_lead_agent (apps/server/app/graph.py) only writes
@@ -185,7 +186,7 @@ export type QuestionRequest = {
 
 /** One planned sub-task and how it is going. The lead plans them; the
  *  supervisor runs them with a concurrency cap. */
-export type SubagentTask = {
+export type SubagentTask = TaskProgressMetadata & {
   id: string;
   title: string;
   workspace_id?: string | null;
@@ -201,7 +202,7 @@ export type SubagentTask = {
    *  ladder asked for). A plan routes its tasks to different models on purpose,
    *  so "codex" alone does not say what ran. */
   model?: string;
-  status: "running" | "done" | "error" | "timeout" | "blocked" | "unknown";
+  status: "queued" | "waiting" | "running" | "done" | "integrated" | "error" | "timeout" | "blocked" | "cancelled" | "interrupted" | "superseded" | "unknown";
   started_at?: number;
   duration_ms?: number;
   /** Server start translated to the browser's clock for live rendering. */
@@ -350,6 +351,7 @@ function messagesFromTurns(turns: HistoryTurn[]): ChatMessage[] {
             mode: "delegate",
             note: "",
             tasks: subagents.map((task) => ({
+              ...task,
               id: task.id,
               title: task.title,
               branch: task.branch,
@@ -875,15 +877,7 @@ export function useChatSocket(initialThreadId: string) {
             ...current,
             tasks: exists
               ? current.tasks.map((item) => item.id === task.id
-                ? {
-                    ...item,
-                    ...task,
-                    // A status update carries an empty list until the run is
-                    // over, and an empty list is not news: what the gate and
-                    // the stream have already reported stays.
-                    tools: task.tools?.length ? task.tools : item.tools,
-                    blocks: task.blocks?.length ? task.blocks : item.blocks,
-                  }
+                ? mergeTaskSnapshot(item, task)
                 : item)
               : [...current.tasks, task],
           };
