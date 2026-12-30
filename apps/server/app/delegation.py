@@ -64,6 +64,7 @@ class DelegationManager:
         self.by_id: dict[str, asyncio.Task] = {}
         self.by_request: dict[tuple[int, str, str, str, str, str, str], str] = {}
         self.on_complete: Optional[Callable[[str, dict], Awaitable[None]]] = None
+        self.on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None
 
     async def request(
         self, generation: int, title: str, prompt: str,
@@ -88,9 +89,13 @@ class DelegationManager:
                             dependency = self.by_id.get(need)
                             if dependency is None:
                                 raise ValueError(f"알 수 없는 선행 작업: {need}")
+                            if not dependency.done() and self.on_progress is not None:
+                                await self.on_progress(task_id, "dependency_wait")
                             result = await asyncio.shield(dependency)
                             if result.get("status") != "done":
                                 raise ValueError(f"선행 작업 실패: {need}")
+                        if self.on_progress is not None:
+                            await self.on_progress(task_id, "queued")
                         async with self.condition:
                             self.waiting[task_id] = self.priorities[task_id]
                             await self.condition.wait_for(lambda: (
@@ -193,7 +198,13 @@ async def run_routed_task(
     profile: str = "",
     read_only: bool = False,
     read_only_credential: SecretStr | None = None,
+    on_progress: Optional[Callable[..., Awaitable[None]]] = None,
 ) -> dict:
+    async def progress(phase, **details):
+        if on_progress is not None:
+            await on_progress(phase, **details)
+
+    await progress("preparing")
     try:
         profile = parse_profile(profile)
         validate_read_only(read_only, profile, branch=branch_name,
@@ -210,6 +221,7 @@ async def run_routed_task(
             task_id=task_id or uuid.uuid4().hex, control=control, usage_tracker=usage_tracker,
             native_agents=native_agents, send=send, secrets=secrets, origin_client_id=origin_client_id,
             upstream=upstream, activity=activity,
+            on_progress=on_progress,
         )
     agent_id = f"routed:{task_id or uuid.uuid4().hex[:12]}"
     original_prompt = prompt
@@ -248,6 +260,7 @@ async def run_routed_task(
                     )
             applied_revision = revision
             task["revision"] = revision
+            await progress("running", revision=revision, attempt=attempt + 1)
             worker = asyncio.create_task(_run_ladder(routes, task, instruction, cwd, resume=resume, **kwargs))
             changed = asyncio.create_task(control.changed.wait()) if control is not None else None
             try:
@@ -280,6 +293,7 @@ async def run_routed_task(
                 checked_head = await check_checkout() if check_checkout is not None else ""
             except branches.BranchError as exc:
                 return {**result, **preparation_failure(exc, "integration")}
+            await progress("verifying", revision=revision, attempt=attempt + 1)
             check = await verification.verify(command, cwd)
             if control is not None and control.revision != revision:
                 attempt = 0
@@ -441,6 +455,7 @@ async def run_routed_task(
                                                       "duration_ms": task["duration_ms"]})
         prepared = result.get("preparation", {})
         if result["status"] == "done" and prepare_task_branch is not None:
+            await progress("preparing_integration", revision=task.get("revision", 1))
             try:
                 prepared = await prepare_task_branch(branch, title, task)
             except Exception as exc:
@@ -504,6 +519,7 @@ async def run_routed_task(
     if tree is not None:
         prepared = {}
         if result["status"] == "done":
+            await progress("preparing_integration", revision=task.get("revision", 1))
             outcome = await branches.prepare_worktree(tree, f"ANA delegate: {title}", base_commit=task["base_commit"])
             prepared = {**outcome.as_dict(), "commit": outcome.commit, "stage": "integration"}
             if outcome.status not in ("ready", "empty"):

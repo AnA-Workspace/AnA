@@ -164,7 +164,16 @@ class TurnRunner:
             if metadata:
                 task.update(metadata)
                 await project.save()
-        if self.task_store is None or not self.client_id:
+            # CLI completion is not assignment completion: checks and branch
+            # preparation may still be running. Also covers late output while
+            # the coordinator is waiting for input or has cancelled the task.
+            frame["task"] = {**card, **{key: task[key] for key in (
+                "status", "revision", "progress", "needs", "read_only",
+            ) if key in task}}
+            native = self.gate_session.native_agents.get(f"routed:{task_id}")
+            if native is not None:
+                native.update({key: task[key] for key in ("revision", "progress", "needs", "read_only") if key in task})
+        if self.task_store is None:
             return
         tasks = frame.get("tasks", []) if frame.get("type") == "plan" else []
         if frame.get("verification"):
@@ -178,11 +187,14 @@ class TurnRunner:
             if not task.get("id"):
                 continue
             client_id = task.get("turn_client_id") or self.client_id
+            if not client_id:
+                continue
             key = (client_id, task["id"])
             if "status" not in task and key in self.task_states:
                 continue
             status = (task.get("status") or "queued", task.get("workspace_id"),
-                      task.get("error"), task.get("verification"), task.get("merge"))
+                      task.get("error"), task.get("verification"), task.get("merge"),
+                      task.get("revision"), task.get("progress"), task.get("preparation"))
             if self.task_states.get(key) == status:
                 continue
             try:
@@ -360,8 +372,8 @@ class TurnRunner:
         # outlive the connection that asked for it.
         if self.before_turn is not None:
             await self.before_turn()
-        if getattr(self.gate_session, "project", None) is not None:
-            project = self.gate_session.project
+        project = getattr(self.gate_session, "project", None)
+        if project is not None:
             config = self.config["configurable"]
             internal = bool(config.get("internal_turn"))
             config["project_context"] = await project.prepare_turn(prompt, self.client_id, internal)
@@ -375,6 +387,9 @@ class TurnRunner:
         self.gate_session.turn_generation += 1
         self.gate_session.timeline = timeline
         for agent_id, task in list(self.gate_session.native_agents.items()):
+            assignment = project.state["tasks"].get(agent_id.removeprefix("routed:"), {}) if project else {}
+            if assignment.get("status") in ("running", "queued", "waiting"):
+                continue
             if task.get("status") not in ("running", "queued", "waiting"):
                 self.gate_session.native_agents.pop(agent_id, None)
         self.gate_session.pending_native_titles.clear()

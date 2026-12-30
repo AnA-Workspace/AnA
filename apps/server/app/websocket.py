@@ -1550,6 +1550,24 @@ async def _build_runner(
     if role == "lead":
         gate_session.project = coordinator
 
+    async def relay_task_change(record):
+        card = gate_session.native_agents.get(f"routed:{record['id']}")
+        if card is None:
+            return  # Recovery is available through the durable task endpoint.
+        snapshot = {**card, **{key: record[key] for key in (
+            "status", "revision", "progress", "needs", "read_only", "preparation",
+            "execution", "verification", "error", "commit",
+        ) if key in record}}
+        snapshot["blocks"] = [dict(block) for block in card.get("blocks", [])]
+        snapshot["tools"] = list(card.get("tools", []))
+        card.update(snapshot)
+        await gate_session.send({"type": "subagent", "text": "", "session_id": None,
+                                 "is_error": record["status"] in ("error", "superseded"),
+                                 "agent": card.get("agent"), "task": snapshot})
+
+    coordinator.on_task_change = relay_task_change
+    delegations.on_progress = coordinator.task_changed
+
     def release_task_branch(workspace_path: str, result: dict) -> None:
         from packages.governance.atomic import write_text
         write_text(Path(workspace_path) / ".ana" / "delegation-running.json",
@@ -1735,6 +1753,7 @@ async def _build_runner(
             "id": f"native:routed:{new_task_id}", "title": title, "status": "queued",
             "agent": parent_agent or "auto", "model": parent_model, "goal_id": goal_id,
             "revision": 1, "priority": priority, "prompt": mask_secrets(prompt, registered_secrets),
+            "needs": needs or [], "progress": dict(coordinator.state["tasks"][new_task_id]["progress"]),
             "turn_client_id": origin_client_id, "tools": [], "blocks": [], "output": "",
             **({"profile": worker_profile} if worker_profile else {}),
             **({"read_only": True} if read_only else {}),
@@ -1800,6 +1819,7 @@ async def _build_runner(
                 project_context=coordinator.context, upstream=tuple(upstream),
                 checkout_started=checkout_started, prior_base_commit=prior_base_commit,
                 is_resume=existing_branch is not None,
+                on_progress=lambda phase, **details: coordinator.task_changed(new_task_id, phase, **details),
             )
             if read_only and result["status"] == "done":
                 result["dependency_revisions"] = {

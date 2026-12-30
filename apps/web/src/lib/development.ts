@@ -1,4 +1,5 @@
 import { api, ApiError } from "@/lib/api";
+import type { TaskProgressMetadata } from "@/lib/task-progress";
 
 export type DevPanel = "changes" | "run" | "links" | "terminal" | "activity";
 export const developmentHref = (id: string, panel: DevPanel) =>
@@ -13,11 +14,10 @@ export type CheckoutOptions = {
   refs: { ref: string; name: string; commit: string }[];
   worktrees: { path: string; commit: string; branch: string }[];
 };
-export type TaskState = {
+export type TaskState = TaskProgressMetadata & {
   id: string; client_id: string; thread_id: string; title: string; status: string;
-  agent?: string; branch?: string; workspace_id?: string; error?: string;
+  agent?: string; model?: string; branch?: string; workspace_id?: string; error?: string;
   merge?: { status?: string; merged?: boolean; empty?: boolean; commit?: string; detail?: string; reason?: string };
-  verification?: { command?: string; ran?: boolean; passed?: boolean; failed?: boolean; status?: string; output?: string; reason?: string; exit_code?: number };
 };
 export type PendingRequest = { id: string; thread_id: string; workspace: string; kind: "approval" | "question" };
 export type Activity = {

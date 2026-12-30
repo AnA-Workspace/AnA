@@ -1,3 +1,4 @@
+import type { TaskProgressMetadata } from "@/lib/task-progress";
 import {
   resolveApiBase,
   resolveSocketUrl,
@@ -107,7 +108,7 @@ export type HistoryTurn = {
     client_id?: string;
     internal_turn?: boolean;
     duration_ms?: number;
-    subagents?: {
+    subagents?: (TaskProgressMetadata & {
       id: string;
       title: string;
       workspace_id?: string | null;
@@ -126,7 +127,7 @@ export type HistoryTurn = {
       /** What this sub-agent said and did, in order. Absent on turns recorded
        *  before sub-agents kept one. */
       blocks?: HistoryBlock[];
-    }[];
+    })[];
   };
 };
 

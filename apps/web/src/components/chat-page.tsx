@@ -263,19 +263,27 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
   };
 
   const [taskStates, setTaskStates] = useState<TaskState[]>([]);
-  const activeTasks = taskStates.some((task) => task.status === "queued" || task.status === "running");
+  const activeTasks = taskStates.some((task) => task.status === "queued" || task.status === "waiting" || task.status === "running");
   useEffect(() => {
     const controller = new AbortController();
+    let latestRequest = 0;
     const refresh = () => {
       if (document.visibilityState !== "visible") return;
+      const request = ++latestRequest;
       void dev<{ tasks: TaskState[] }>(sessionId, "/tasks", { signal: controller.signal })
         .then(({ tasks }) => {
-          if (!controller.signal.aborted) setTaskStates(tasks.filter((task) => task.thread_id === sessionId));
+          if (!controller.signal.aborted && request === latestRequest) setTaskStates(tasks.filter((task) => task.thread_id === sessionId));
         }).catch(() => {});
     };
     refresh();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
     const timer = activeTasks || streaming ? window.setInterval(refresh, 2300) : undefined;
-    return () => { controller.abort(); window.clearInterval(timer); };
+    return () => {
+      controller.abort(); window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [sessionId, activeTasks, streaming, turnsFinished]);
   const currentPromptId = messages.findLast((message) => message.role === "user")?.clientId;
   const durablePlan = currentPromptId ? taskStates.some((task) => task.client_id === currentPromptId) : false;
@@ -289,9 +297,9 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
   const delegation = useMemo(() => buildDelegation({
     live: plan?.tasks.map((task) => ({ task })) ?? [],
     finished: messages.flatMap((message) => message.plan?.tasks.map((task) => ({ task, turnId: message.turnId })) ?? []),
-    durable: taskStates,
+    durable: taskStates.filter((task) => task.thread_id === sessionId),
     visibleWorkspaceIds: visibleBranchIds,
-  }), [plan, messages, taskStates, visibleBranchIds]);
+  }), [plan, messages, taskStates, visibleBranchIds, sessionId]);
   const openDelegated = (item: DelegationItem) => {
     if (item.workspaceId) openSubagent(`/${encodeURIComponent(item.workspaceId)}`, { title: item.title, detail: item.branch });
     else if (item.plan) openTask(item.plan.task, item.plan.turnId);
