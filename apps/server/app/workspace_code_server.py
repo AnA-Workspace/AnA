@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from fastapi import HTTPException
 
+from apps.server.app.workspace_code_context import EditorContext
 from apps.server.app.workspace_processes import port_ready, process_env
 
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -48,6 +49,7 @@ class CodeServer:
     process: asyncio.subprocess.Process
     password: str = field(repr=False)
     last_used: float = 0
+    context: EditorContext | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -194,15 +196,25 @@ class WorkspaceCodeServers:
                     "--disable-telemetry", "--disable-update-check", "--disable-workspace-trust",
                     "--ignore-last-opened", "--extensions-dir", str(extensions),
                     "--user-data-dir", str(data), "--config", str(config), str(workspace.path)]
+            bridge = None
             try:
+                bridge = await EditorContext.start(workspace.path, self.clock)
                 process = await asyncio.create_subprocess_exec(
-                    *args, cwd=workspace.path, env={**process_env(), "PASSWORD": password},
+                    *args, cwd=workspace.path, env={
+                        **process_env(), "PASSWORD": password,
+                        "ANA_EDITOR_CONTEXT_SOCKET": bridge.socket_path,
+                        "ANA_EDITOR_CONTEXT_ROOT": str(bridge.root),
+                    },
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
                 )
-            except OSError:
-                raise HTTPException(503, "code-server를 시작하지 못했습니다. 서버 이미지와 작업 폴더 권한을 확인하세요.") from None
-            entry = CodeServer(workspace.id, port, process, password, self.clock())
+            except BaseException as exc:
+                if bridge is not None:
+                    await bridge.close()
+                if isinstance(exc, OSError):
+                    raise HTTPException(503, "code-server를 시작하지 못했습니다. 서버 이미지와 작업 폴더 권한을 확인하세요.") from None
+                raise
+            entry = CodeServer(workspace.id, port, process, password, self.clock(), bridge)
             self.items[workspace.id] = entry
             ready = False
             try:
@@ -247,6 +259,8 @@ class WorkspaceCodeServers:
         self.tickets = {key: ticket for key, ticket in self.tickets.items() if ticket.expires > self.clock()}
 
     async def _stop(self, entry: CodeServer) -> None:
+        if entry.context is not None:
+            await entry.context.close()
         # Signal the entire group even when its original parent has exited.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(entry.process.pid, signal.SIGTERM)
@@ -276,6 +290,8 @@ class WorkspaceCodeServers:
                     entry.last_used = self.clock()
                 elif self.clock() - entry.last_used >= self.idle_seconds:
                     await self._stop(entry)
+                if entry.context is not None:
+                    entry.context.expire()
 
     async def _monitor(self) -> None:
         while True:

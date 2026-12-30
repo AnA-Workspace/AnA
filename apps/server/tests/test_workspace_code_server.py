@@ -116,8 +116,13 @@ async def test_lazy_launch_shared_environment_isolated_editor_state_and_reuse(ru
             assert flag in args
         assert entry.password not in " ".join(args)
         assert record["env"]["PASSWORD"] == entry.password
-        assert {k: v for k, v in record["env"].items() if k != "PASSWORD"} == process_env()
-        assert not any(key.startswith("ANA_") for key in record["env"])
+        assert record["env"] == {
+            **process_env(), "PASSWORD": entry.password,
+            "ANA_EDITOR_CONTEXT_SOCKET": entry.context.socket_path,
+            "ANA_EDITOR_CONTEXT_ROOT": checkout.path,
+        }
+        assert Path(entry.context.socket_path).is_socket()
+        assert Path(entry.context.socket_path).parent.stat().st_mode & 0o777 == 0o700
         assert entry.password not in repr(entry)
     args_a, args_b = one["args"], two["args"]
     assert args_a[args_a.index("--extensions-dir") + 1] == str(manager.root / "workspaces/first/extensions")
@@ -258,12 +263,15 @@ async def test_max_instances_evicts_lru_and_invalidates_tickets(runtime, workspa
     token = manager.issue_ticket(first.id, a)
     runtime.now[0] = 1
     b = await manager.ensure(second)
+    socket_path = Path(b.context.socket_path)
+    b.context.begin(second.id)
     runtime.now[0] = 2
     await manager.ensure(first)
     runtime.now[0] = 3
     c = await manager.ensure(third)
     assert a.process.returncode is None and c.process.returncode is None
     assert b.process.returncode is not None
+    assert not socket_path.exists() and not b.context.pending
     assert set(manager.items) == {first.id, third.id}
     assert await manager.consume_ticket(first.id, token) is a
 

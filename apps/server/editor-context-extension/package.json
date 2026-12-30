@@ -1,0 +1,16 @@
+{
+  "name": "editor-context",
+  "publisher": "ana",
+  "version": "1.0.0",
+  "engines": {"vscode": "^1.80.0"},
+  "extensionKind": ["workspace"],
+  "main": "./extension.cjs",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ana.captureEditorContext",
+        "title": "ANA: 현재 편집기 컨텍스트 보내기"
+      }
+    ]
+  }
+}

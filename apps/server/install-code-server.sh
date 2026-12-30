@@ -24,6 +24,9 @@ echo "$sha256  $staging/$archive" | sha256sum -c -
 tar -xzf "$staging/$archive" -C "$staging" --no-same-owner
 # Scope browser state before publishing the verified standalone installation.
 python3 "$(dirname "$0")/patch-code-server-storage.py" "$staging/code-server-$version-linux-$arch"
+# Ship the first-party integration as a built-in workspace extension.
+cp -R "$(dirname "$0")/editor-context-extension" \
+    "$staging/code-server-$version-linux-$arch/lib/vscode/extensions/ana-editor-context"
 mkdir -p "$prefix/lib" "$prefix/bin"
 mv "$staging/code-server-$version-linux-$arch" "$prefix/lib/code-server-$version"
 ln -s "$prefix/lib/code-server-$version/bin/code-server" "$prefix/bin/code-server"
