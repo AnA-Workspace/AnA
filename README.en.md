@@ -641,6 +641,13 @@ finishes.
   commits and merges into the calling checkout, then removes the task branch
   while moving its turn history to the caller. A failed, dirty, or conflicted
   merge keeps the branch and reports the reason to the lead in a new turn.
+- The lead can pass `run_task` a `profile` that fits the task: `architect` and
+  `reviewer` (Extra), `frontend`, `backend`, `debugger` and `integrator` (High),
+  `researcher` and `tester` (Medium), or `explorer` (Low). A profile sets role
+  instructions and a default tier; it does not change permissions. An explicit
+  `tier` wins, and a task without a profile still starts one tier below the lead.
+  Change a profile's tier under `profiles` in `routing.yaml`
+  (`packages/orchestrator/profiles.py`).
 - A rung that refuses for lack of capacity (a spent 5-hour window, a bad
   credential) rests for `ANA_RUNG_COOLDOWN_SECONDS` (default 900) instead of
   being asked again by every following task.
