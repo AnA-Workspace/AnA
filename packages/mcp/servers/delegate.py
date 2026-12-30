@@ -44,9 +44,38 @@ def _tool(name, description, properties, required=()):
 
 TEXT = {"type": "string"}
 PROJECT_TOOLS = [
-    _tool("project_state", "Read durable goals, tasks, questions and shared decisions. Pass task_id for a full task record beyond the bounded shared snapshot.", {"task_id": TEXT}),
-    _tool("update_goal", "Set acceptance criteria, verification command and active/blocked/done status for an existing goal.", {
-        "goal_id": TEXT, "criteria": TEXT, "verify": TEXT,
+    _tool("project_state", "Read durable goals, tasks, questions and shared decisions. Pass task_id for a full task record beyond the bounded shared snapshot, or goal_id for a goal's acceptance items, evidence and unmet reasons.", {"task_id": TEXT, "goal_id": TEXT}),
+    _tool("update_goal", (
+        "Set acceptance criteria, verification command and active/blocked/done status for an existing goal. "
+        "For multi-step work, also record named acceptance items; ANA refuses done while any is unmet and "
+        "project_state lists the unmet reasons. Skip acceptance for simple answers. Changing criteria or "
+        "acceptance, or amending the request, starts a new goal revision: review and resend the full acceptance "
+        "list, and record manual evidence again. Avoid rewriting criteria in the same call as status=done. "
+        "On refusal, resolve the listed reasons instead of repeating the call or dropping items."
+    ), {
+        "goal_id": TEXT, "criteria": TEXT,
+        "verify": {"type": "string", "description": "Executable check of the integrated project; ANA runs it on every status=done"},
+        "acceptance": {
+            "type": "array", "maxItems": 20,
+            "description": "Complete replacement list of conditions required for done. Omit to keep the current list",
+            "items": {"type": "object", "required": ["id", "description", "kind"], "properties": {
+                "id": {"type": "string", "description": "Stable short name: letters, digits, _ or -"},
+                "description": {"type": "string", "maxLength": 300},
+                "kind": {"type": "string", "enum": ["tasks", "verify", "manual"], "description": (
+                    "tasks: required tasks are integrated and their checks passed. "
+                    "verify: the goal's verify command passes. "
+                    "manual: needs evidence of something ANA cannot check, such as an operator action")},
+                "task_ids": {"type": "array", "items": TEXT, "description": (
+                    "tasks only. Required tasks of this goal; omit to require every task, including cancelled ones. "
+                    "A task resumed on the same branch replaces its predecessor automatically")},
+            }},
+        },
+        "evidence": {
+            "type": "array",
+            "description": "Evidence for manual items. Record only what you or the operator actually observed, with its source; never assume an operator action happened",
+            "items": {"type": "object", "required": ["id", "evidence"], "properties": {
+                "id": TEXT, "evidence": {"type": "string", "maxLength": 2000}}},
+        },
         "amends_request": {"type": "boolean", "description": "Link the current new user request to this existing goal as an amendment"},
         "status": {"type": "string", "enum": ["active", "blocked", "done"]},
     }),
