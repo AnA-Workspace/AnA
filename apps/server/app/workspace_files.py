@@ -29,7 +29,7 @@ async def _location(request: Request, workspace_id: str, relative: str) -> tuple
     if relative.startswith("/") or "\\" in relative or "\x00" in relative:
         raise HTTPException(400, "invalid file path")
     parts = Path(relative).parts
-    if any(part in ("..", ".git") for part in parts):
+    if any(part in ("..", ".git") or part.startswith(".ana-restore-") for part in parts):
         raise HTTPException(400, "invalid file path")
     target = root.joinpath(*parts)
     # Refuse symlinks even if they happen to point back into the checkout.
@@ -128,7 +128,8 @@ async def list_files(request: Request, workspace_id: str, path: str = "") -> dic
         "/".join(name.split("/")[:index])
         for name in changes for index in range(1, len(name.split("/")))
     }
-    children = [child for child in directory.iterdir() if child.name != ".git" and not child.is_symlink()]
+    children = [child for child in directory.iterdir()
+                if child.name != ".git" and not child.name.startswith(".ana-restore-") and not child.is_symlink()]
     ignored = _git_ignored(root, [child.relative_to(root).as_posix() for child in children]) if git else {}
     entries = []
     for child in children:
@@ -236,6 +237,9 @@ class FileUpdate(BaseModel):
 @router.put("/content")
 async def write_file(request: Request, workspace_id: str, path: str, body: FileUpdate) -> dict:
     root, target = await _location(request, workspace_id, path)
+    checkpoints = getattr(request.app.state, "message_checkpoints", None)
+    if checkpoints is not None and root in checkpoints.restores:
+        raise HTTPException(409, "이 작업 공간에서 코드 복원이 진행 중입니다.")
     current, _ = _editable_file(target)
     if hashlib.sha256(current).hexdigest() != body.revision:
         raise HTTPException(409, "file changed since it was opened")
@@ -267,4 +271,6 @@ async def write_file(request: Request, workspace_id: str, path: str, body: FileU
             temporary.unlink(missing_ok=True)
 
     _git_status_cache.pop(str(root), None)
+    if checkpoints is not None:
+        checkpoints.overlaps.update(checkpoints.turns.get(root, ()))
     return {"revision": hashlib.sha256(data).hexdigest()}
