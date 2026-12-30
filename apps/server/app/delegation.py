@@ -30,6 +30,7 @@ from packages.orchestrator.breaker import (
     is_usage_limit,
 )
 from packages.orchestrator.cooldown import label_for, shared as shared_cooldowns, usable
+from packages.orchestrator.profiles import parse_profile, profile_prompt
 from packages.orchestrator.routing import load_routing_table
 
 
@@ -175,12 +176,21 @@ async def run_routed_task(
     checkout_started: Optional[Callable[[dict], Awaitable[None]]] = None,
     prior_base_commit: str = "",
     is_resume: bool = False,
+    profile: str = "",
 ) -> dict:
+    try:
+        profile = parse_profile(profile)
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
     agent_id = f"routed:{task_id or uuid.uuid4().hex[:12]}"
     original_prompt = prompt
     context_snapshot = project_context() if callable(project_context) else project_context
     if context_snapshot:
         prompt = f"{context_snapshot}\n\n[YOUR TASK]\n{prompt}"
+    # Also prepended to revised requirements, which replace the whole prompt.
+    role_prefix = f"{profile_prompt(profile)}\n\n" if profile else ""
+    if role_prefix:
+        prompt = role_prefix + (prompt if context_snapshot else f"[YOUR TASK]\n{prompt}")
 
     def current_verifier():
         return verify() if callable(verify) else verify
@@ -202,7 +212,7 @@ async def run_routed_task(
                 control.changed.clear()
                 if control.instruction and applied_revision != revision:
                     instruction = (
-                        f"[REVISED REQUIREMENTS v{revision}]\n{control.instruction}\n"
+                        f"{role_prefix}[REVISED REQUIREMENTS v{revision}]\n{control.instruction}\n"
                         "Inspect the existing branch and preserve completed work. "
                         "Continue only the remaining work for these requirements.\n"
                         + (project_context() if callable(project_context) else project_context)
@@ -275,6 +285,7 @@ async def run_routed_task(
         target_tier, candidates = load_routing_table().delegation_routes(
             parent_tier=parent_tier, override=tier, usage=usage_tracker.snapshot(),
             parent_agent=parent_agent, parent_model=parent_model, parent_effort=parent_effort,
+            profile=profile,
         )
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
@@ -287,7 +298,7 @@ async def run_routed_task(
             "model": selected.model, "tier": selected.tier, "status": "running", "output": "",
             "prompt": mask_secrets(original_prompt, secrets or []),
             "tools": [], "blocks": [], "turn_client_id": origin_client_id,
-            "runtime_id": agent_id}
+            "runtime_id": agent_id, **({"profile": profile} if profile else {})}
     native_agents[agent_id] = task
     timing = None
 
@@ -333,7 +344,8 @@ async def run_routed_task(
             identity["base_commit"] = task["base_commit"] = base_commit
             marker = Path(branch.path) / ".ana" / "delegation-running.json"
             marker_data = {"origin": thread_id, "title": title, **identity,
-                           "prompt": mask_secrets(original_prompt, secrets or []), "verify": current_verifier()}
+                           "prompt": mask_secrets(original_prompt, secrets or []), "verify": current_verifier(),
+                           **({"profile": profile} if profile else {}), **({"tier": tier} if tier else {})}
             write_text(marker, json.dumps(marker_data, ensure_ascii=False))
             if checkout_started is not None:
                 await checkout_started(identity)

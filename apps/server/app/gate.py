@@ -26,6 +26,7 @@ from packages.governance.subagent_scope import (
 from packages.governance.workspace import agent_state_prefixes, escaping_paths
 from packages.mcp.registry import LEAD, load_registry
 from packages.orchestrator import timeline as timeline_blocks
+from packages.orchestrator.acceptance import GoalIncomplete
 from packages.orchestrator.branch_names import conventional_problem
 from packages.orchestrator.branches import BranchError
 from packages.orchestrator.branch_store import (
@@ -39,6 +40,7 @@ from packages.orchestrator.workspaces import (
     list_branches,
     rename_workspace,
 )
+from packages.orchestrator.profiles import parse_profile
 from packages.orchestrator.settings import yolo as yolo_mode
 from packages.orchestrator.schedules import (
     CronError,
@@ -156,6 +158,7 @@ class DelegateRequest(BaseModel):
     name: str = ""
     branch: str = ""
     tier: str = ""
+    profile: str = ""
 
 
 @router.post("/gate/delegate")
@@ -172,12 +175,16 @@ async def gate_delegate(
     if not body.task_id and (not body.title.strip() or not body.prompt.strip()):
         raise HTTPException(status_code=422, detail="title and prompt are required")
     tier = body.tier.strip()
-    if body.goal_id or body.needs or body.priority or body.workspace_id:
+    try:
+        profile = parse_profile(body.profile)
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+    if body.goal_id or body.needs or body.priority or body.workspace_id or profile:
         return await session.delegate_worker(
             body.title.strip()[:120], body.prompt.strip(), body.task_id.strip(),
             body.name.strip(), body.branch.strip(), tier, verify=body.verify.strip(),
             goal_id=body.goal_id, needs=body.needs, priority=body.priority,
-            workspace_id=body.workspace_id,
+            workspace_id=body.workspace_id, **({"profile": profile} if profile else {}),
         )
     if body.verify.strip():
         return await session.delegate_worker(
@@ -206,6 +213,8 @@ class ProjectAction(BaseModel):
     question_id: str = ""
     answers: list[str | list[str]] = []
     criteria: str = ""
+    acceptance: list[dict] | None = None
+    evidence: list[dict] = []
     verify: str = ""
     status: str = ""
     operation: str = ""
@@ -223,6 +232,8 @@ async def gate_project(request: Request, body: ProjectAction,
         raise HTTPException(status_code=409, detail="no project lead for this session")
     try:
         return await session.project.action(**body.model_dump())
+    except GoalIncomplete as exc:
+        return {"status": "error", "error": str(exc), "unmet": exc.unmet}
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
 

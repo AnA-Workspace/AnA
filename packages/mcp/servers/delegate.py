@@ -5,6 +5,7 @@ import sys
 import urllib.request
 
 from packages.orchestrator.branch_names import conventional_problem
+from packages.orchestrator.profiles import PROFILES, parse_profile
 
 TOOL_NAME = "run_task"
 TOOL = {
@@ -25,9 +26,16 @@ TOOL = {
             "name": {"type": "string", "description": "Optional human-readable name for the persistent task branch; defaults to title"},
             "branch": {"type": "string", "description": "Required for a new task (not when resuming with workspace_id or task_id). The exact Git branch name you choose from the request, in type/kebab-case with meaningful English words, e.g. feat/config-ui-improve or fix/docs-bugs (types: feat, fix, docs, refactor, test, chore, hotfix, release; lowercase a-z0-9 and hyphens, one slash, at most 60 chars). An invalid name is rejected before any work starts, and an existing name is rejected"},
             "verify": {"type": "string", "description": "Executable acceptance check, run by ANA before completion"},
+            "profile": {
+                "type": "string", "enum": list(PROFILES),
+                "description": "Specialist role for the worker, chosen by the task's main work: "
+                + "; ".join(f"{name} = {profile.use_for}" for name, profile in PROFILES.items())
+                + ". Adds role instructions and a default tier; grants no permission. Omit when none fits. "
+                "Resuming with workspace_id keeps the previous profile when omitted.",
+            },
             "tier": {
                 "type": "string", "maxLength": 64,
-                "description": "Use an exact configured name from the lead instructions. Honor the user's choice; otherwise choose by task complexity or omit for the default.",
+                "description": "Use an exact configured name from the lead instructions. Honor the user's choice; otherwise choose by task complexity or omit for the default. With a profile, omit it to use the profile's tier; an explicit tier wins.",
             },
             "task_id": {"type": "string", "description": "ID returned while running; resumes waiting for that same task"},
         },
@@ -44,9 +52,38 @@ def _tool(name, description, properties, required=()):
 
 TEXT = {"type": "string"}
 PROJECT_TOOLS = [
-    _tool("project_state", "Read durable goals, tasks, questions and shared decisions. Pass task_id for a full task record beyond the bounded shared snapshot.", {"task_id": TEXT}),
-    _tool("update_goal", "Set acceptance criteria, verification command and active/blocked/done status for an existing goal.", {
-        "goal_id": TEXT, "criteria": TEXT, "verify": TEXT,
+    _tool("project_state", "Read durable goals, tasks, questions and shared decisions. Pass task_id for a full task record beyond the bounded shared snapshot, or goal_id for a goal's acceptance items, evidence and unmet reasons.", {"task_id": TEXT, "goal_id": TEXT}),
+    _tool("update_goal", (
+        "Set acceptance criteria, verification command and active/blocked/done status for an existing goal. "
+        "For multi-step work, also record named acceptance items; ANA refuses done while any is unmet and "
+        "project_state lists the unmet reasons. Skip acceptance for simple answers. Changing criteria or "
+        "acceptance, or amending the request, starts a new goal revision: review and resend the full acceptance "
+        "list, and record manual evidence again. Avoid rewriting criteria in the same call as status=done. "
+        "On refusal, resolve the listed reasons instead of repeating the call or dropping items."
+    ), {
+        "goal_id": TEXT, "criteria": TEXT,
+        "verify": {"type": "string", "description": "Executable check of the integrated project; ANA runs it on every status=done"},
+        "acceptance": {
+            "type": "array", "maxItems": 20,
+            "description": "Complete replacement list of conditions required for done. Omit to keep the current list",
+            "items": {"type": "object", "required": ["id", "description", "kind"], "properties": {
+                "id": {"type": "string", "description": "Stable short name: letters, digits, _ or -"},
+                "description": {"type": "string", "maxLength": 300},
+                "kind": {"type": "string", "enum": ["tasks", "verify", "manual"], "description": (
+                    "tasks: required tasks are integrated and their checks passed. "
+                    "verify: the goal's verify command passes. "
+                    "manual: needs evidence of something ANA cannot check, such as an operator action")},
+                "task_ids": {"type": "array", "items": TEXT, "description": (
+                    "tasks only. Required tasks of this goal; omit to require every task, including cancelled ones. "
+                    "A task resumed on the same branch replaces its predecessor automatically")},
+            }},
+        },
+        "evidence": {
+            "type": "array",
+            "description": "Evidence for manual items. Record only what you or the operator actually observed, with its source; never assume an operator action happened",
+            "items": {"type": "object", "required": ["id", "evidence"], "properties": {
+                "id": TEXT, "evidence": {"type": "string", "maxLength": 2000}}},
+        },
         "amends_request": {"type": "boolean", "description": "Link the current new user request to this existing goal as an amendment"},
         "status": {"type": "string", "enum": ["active", "blocked", "done"]},
     }),
@@ -107,6 +144,10 @@ def _call(arguments: dict) -> dict:
     name = str(arguments.get("name") or "").strip()
     branch = str(arguments.get("branch") or "").strip()
     tier = str(arguments.get("tier") or "").strip()
+    try:
+        profile = parse_profile(arguments.get("profile"))
+    except ValueError as exc:
+        return {"content": [{"type": "text", "text": f"nothing was started. {exc}"}], "isError": True}
     if not task_id and (not title or not prompt):
         return {"content": [{"type": "text", "text": "title and prompt, or task_id, are required"}], "isError": True}
     if not task_id and not str(arguments.get("workspace_id") or "").strip():
@@ -122,6 +163,7 @@ def _call(arguments: dict) -> dict:
                          "name": name, "branch": branch,
                          **({"verify": str(arguments["verify"])} if arguments.get("verify") else {}),
                          **({"tier": tier} if tier else {}),
+                         **({"profile": profile} if profile else {}),
                          **{key: arguments[key] for key in ("goal_id", "needs", "priority", "workspace_id") if key in arguments}}).encode("utf-8"),
         headers={
             "content-type": "application/json",

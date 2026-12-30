@@ -208,6 +208,32 @@ Codex와 OpenCode CLI는 서버 이미지에 검증된 버전이 포함됩니다
 관련 내용을 넣습니다. 격리된 체크아웃에만 있는 파일은 후속 워커가 갖고 있다고
 가정하지 말고, 핵심 내용을 보고에 담고 필요한 경우 접근을 확인합니다.
 
+**목표 완료 조건:** 리드는 `delegate.update_goal`의 `acceptance`에 이름 있는 조건을
+기록할 수 있습니다. 하나라도 충족되지 않으면 `status=done`이 거부됩니다. 조건을
+기록하지 않은 목표와 단순 질의응답은 기존 규칙대로 완료됩니다.
+
+| `kind` | 충족 기준 |
+| --- | --- |
+| `tasks` | `task_ids`의 작업(생략 시 목표의 모든 작업)이 통합되고 현재 작업 검증 명령을 통과함. 같은 목표에서 브랜치를 이어받은 작업만 대체로 인정함 |
+| `verify` | 완료 요청 때 AnA가 실행한 목표의 `verify` 명령이 통과함 |
+| `manual` | 운영자 조치처럼 AnA가 확인할 수 없는 일의 근거를 `evidence`로 기록함 |
+
+```json
+{"goal_id": "…", "verify": "python -m pytest -q",
+ "acceptance": [
+   {"id": "api", "description": "API 작업 통합", "kind": "tasks", "task_ids": ["…"]},
+   {"id": "tests", "description": "전체 테스트 통과", "kind": "verify"},
+   {"id": "deploy", "description": "운영자 배포 확인", "kind": "manual"}]}
+```
+
+- `project_state`의 `acceptance.unmet`에 현재 목표의 미충족 사유가 `id`·`code`·`reason`으로
+  표시됩니다. `project_state(goal_id=...)`는 조건과 근거 전체를 보여 줍니다. 상태 조회는
+  명령을 실행하지 않습니다.
+- 기준·조건·요청이 바뀌면 목표 리비전이 올라갑니다. 조건 목록을 다시 제출하고 수동 근거도
+  다시 기록해야 합니다. 작업이 추가되거나 변경되어도 수동 근거는 다시 기록해야 합니다.
+- 목표 검증 중에 목표 상태·리비전이나 목표의 작업이 바뀌면 결과를 버리고 완료를 거부합니다.
+- AnA는 수동 근거의 존재와 최신 여부만 검사하며, 내용이 사실인지는 판단하지 않습니다.
+
 ## 관측성
 
 자체 호스팅이라 아무것도 머신 밖으로 나가지 않습니다:
@@ -727,6 +753,13 @@ shadcn/ui CLI로 생성했고(`base-nova` 스타일, Base UI 프리미티브) �
   실행되고, 브랜치 대화에 진행 상황이 표시됩니다. 완료 보고를 받은 리드가
   `branch.merge_branch`로 병합합니다. 리드가 `retire=true`를 전달하면 병합 후
   브랜치를 정리하고 대화 기록을 원래 워크스페이스로 옮깁니다.
+- 리드는 `run_task`의 `profile`로 작업에 맞는 전문 역할을 고를 수 있습니다:
+  `architect`·`reviewer`(Extra), `frontend`·`backend`·`debugger`·`integrator`(High),
+  `researcher`·`tester`(Medium), `explorer`(Low). 프로필은 역할 지침과 기본 단계를
+  정할 뿐 권한을 바꾸지 않습니다. `tier`를 직접 지정하면 그 값이 우선하고, 프로필을
+  생략하면 기존처럼 리드보다 한 단계 아래에서 시작합니다. 프로필별 단계는
+  `routing.yaml`의 `profiles`에서 바꿀 수 있습니다
+  (`packages/orchestrator/profiles.py`).
 - `ANA_MAX_SUBAGENTS`(기본값 5)가 동시 실행 수를 제한하고, 초과한 작업은
   대기합니다.
 - 워커는 경과 시간이 아니라 침묵으로 제한됩니다.

@@ -125,6 +125,16 @@ prior report with `delegate.project_state(task_id=...)` and include the relevant
 evidence in the next task. Confirm access before relying on an artifact that
 may exist only in a worker checkout.
 
+**Goal acceptance items:** Leads can record named conditions with
+`delegate.update_goal(acceptance=[{id, description, kind, task_ids?}])`. ANA
+refuses `status=done` while any is unmet. `tasks` needs the listed tasks (all
+goal tasks when omitted) integrated with passing checks, `verify` needs the
+goal's verify command to pass, and `manual` needs `evidence=[{id, evidence}]`.
+`project_state` reports unmet reasons without running commands. Changing the
+goal requires resubmitting the list and renewing manual evidence. ANA checks
+that evidence exists and is current, not that it is true. Goals without items
+finish as before.
+
 ## Observability
 
 Self-hosted, so nothing leaves the machine:
@@ -641,6 +651,13 @@ finishes.
   commits and merges into the calling checkout, then removes the task branch
   while moving its turn history to the caller. A failed, dirty, or conflicted
   merge keeps the branch and reports the reason to the lead in a new turn.
+- The lead can pass `run_task` a `profile` that fits the task: `architect` and
+  `reviewer` (Extra), `frontend`, `backend`, `debugger` and `integrator` (High),
+  `researcher` and `tester` (Medium), or `explorer` (Low). A profile sets role
+  instructions and a default tier; it does not change permissions. An explicit
+  `tier` wins, and a task without a profile still starts one tier below the lead.
+  Change a profile's tier under `profiles` in `routing.yaml`
+  (`packages/orchestrator/profiles.py`).
 - A rung that refuses for lack of capacity (a spent 5-hour window, a bad
   credential) rests for `ANA_RUNG_COOLDOWN_SECONDS` (default 900) instead of
   being asked again by every following task.

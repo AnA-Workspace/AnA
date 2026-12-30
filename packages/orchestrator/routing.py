@@ -19,6 +19,7 @@ from typing import Optional
 import yaml
 
 from packages.orchestrator.handoff import AGENTS, DEFAULT_AGENT
+from packages.orchestrator.profiles import PROFILES
 
 AUTO = "auto"
 LEAD = "lead"
@@ -123,10 +124,13 @@ def allowed_agents() -> set[str]:
 
 
 class ModelLadder:
-    def __init__(self, lead: list[Rung], workers: dict[str, list[Rung]], tiers=DEFAULT_TIERS):
+    def __init__(self, lead: list[Rung], workers: dict[str, list[Rung]], tiers=DEFAULT_TIERS,
+                 profiles: Optional[dict[str, str]] = None):
         self.lead = lead or [Rung(agent=DEFAULT_AGENT)]
         self.workers = workers or {}
         self.tiers = tuple(tiers)
+        # Tier overrides per worker profile; the rest use the profile's own.
+        self.profiles = profiles or {}
 
     @classmethod
     def from_yaml(cls, path: os.PathLike | str) -> "ModelLadder":
@@ -141,6 +145,14 @@ class ModelLadder:
         tiers = [name.strip() for name in tiers]
         if len(tiers) != len(set(tiers)):
             raise ValueError("tier names must be unique")
+        profiles = raw.get("profiles") or {}
+        if not isinstance(profiles, dict):
+            raise ValueError("profiles must map a worker profile to a tier")
+        for name, tier in profiles.items():
+            if name not in PROFILES:
+                raise ValueError(f"unknown worker profile: {name}")
+            if tier not in tiers:
+                raise ValueError(f"profiles.{name}: unknown tier {tier!r}")
         ladder = cls(
             lead=_parse_rungs(raw.get("lead"), "lead"),
             workers={
@@ -148,6 +160,7 @@ class ModelLadder:
                 for name, rungs in (raw.get("workers") or {}).items()
             },
             tiers=tiers,
+            profiles=profiles,
         )
         for rungs in (ladder.lead, *ladder.workers.values()):
             if unknown := {rung.tier for rung in rungs if rung.tier and rung.tier not in tiers}:
@@ -178,17 +191,39 @@ class ModelLadder:
             result.extend(sorted(candidates, key=lambda rung: name == tier and rung.agent != preference))
         return result
 
+    def profile_tier(self, profile: str) -> str:
+        """The profile's tier, or "" when this configuration has no such tier."""
+        tier = self.profiles.get(profile) or PROFILES[profile].tier
+        return tier if tier in self.tiers else ""
+
+    def delegation_tier(self, *, parent_tier: str, override: str = "", profile: str = "") -> tuple[str, str]:
+        """The tier a delegated task starts at, and what decided it."""
+        if override:
+            if override not in self.tiers:
+                raise ValueError(f"「{override}」 단계가 라우팅 설정에 없습니다.")
+            return override, "explicit"
+        if profile and (tier := self.profile_tier(profile)):
+            return tier, "profile"
+        if parent_tier in self.tiers:
+            return self.tiers[max(0, self.tiers.index(parent_tier) - 1)], "default"
+        return "", "default"
+
     def delegation_routes(
         self, *, parent_tier: str, override: str, usage: Optional[dict],
         preference: str = AUTO, parent_agent: str = "",
         parent_model: Optional[str] = None, parent_effort: Optional[str] = None,
+        profile: str = "",
     ) -> tuple[str, list[Rung]]:
-        """Start one configured tier below the lead unless the task names a tier."""
-        if override and override not in self.tiers:
-            raise ValueError(f"「{override}」 단계가 라우팅 설정에 없습니다.")
-        tier = override
-        if not tier and parent_tier in self.tiers:
-            tier = self.tiers[max(0, self.tiers.index(parent_tier) - 1)]
+        """Start one configured tier below the lead unless the task names a tier
+        or a profile that has one."""
+        tier, source = self.delegation_tier(parent_tier=parent_tier, override=override, profile=profile)
+        if source == "profile" and not self.tier_candidates(tier, LEAD, preference, usage):
+            # Nothing at or below the profile's tier is available, for example
+            # when the only Low CLI is switched off. Route like an unprofiled task.
+            return self.delegation_routes(
+                parent_tier=parent_tier, override="", usage=usage, preference=preference,
+                parent_agent=parent_agent, parent_model=parent_model, parent_effort=parent_effort,
+            )
         allowed = allowed_agents()
         rows = [rung for rung in self.lead if rung.agent in allowed]
         if tier:
