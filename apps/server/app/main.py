@@ -19,7 +19,7 @@ load_dotenv()
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from apps.server.app.capabilities import router as capabilities_router
@@ -28,7 +28,7 @@ from apps.server.app.workspace_processes import WorkspaceProcesses
 from apps.server.app.workspace_code_server import WorkspaceCodeServers
 from apps.server.app.workspace_merge import merge_workspace
 from apps.server.app.workspace_files import router as workspace_files_router
-from apps.server.app import scheduler
+from apps.server.app import read_only, scheduler
 from apps.server.app.runners import RunnerRegistry
 from apps.server.app.gate import router as gate_router
 from apps.server.app.workspace_import import router as workspace_import_router
@@ -161,6 +161,8 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Keep the provider credential out of the environment inherited by children.
+    app.state._read_only_api_key = SecretStr(os.environ.pop(read_only.API_KEY_ENV, "").strip())
     dsn = os.environ.get("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/ana")
 
     pool = await create_pool(dsn)

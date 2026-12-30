@@ -7,7 +7,10 @@ import uuid
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
+from pydantic import SecretStr
+
 from apps.server.app.graph import _run_worker, attribute
+from apps.server.app import read_only as read_only_runtime
 from packages.governance.secrets import mask as mask_secrets
 from packages.governance.atomic import write_text
 from packages.governance.subagent_scope import Scope
@@ -30,7 +33,7 @@ from packages.orchestrator.breaker import (
     is_usage_limit,
 )
 from packages.orchestrator.cooldown import label_for, shared as shared_cooldowns, usable
-from packages.orchestrator.profiles import parse_profile, profile_prompt
+from packages.orchestrator.profiles import parse_profile, profile_prompt, validate_read_only
 from packages.orchestrator.routing import load_routing_table
 
 
@@ -144,6 +147,17 @@ class DelegationManager:
             self.condition.notify_all()
 
 
+def read_only_route(parent_tier, tier, profile, usage_tracker, credential: SecretStr | None):
+    _, candidates = load_routing_table().delegation_routes(
+        parent_tier=parent_tier, override=tier, profile=profile, usage=usage_tracker.snapshot(),
+    )
+    routes = usable(candidates)
+    if not routes:
+        raise ValueError("읽기 전용 작업에 사용할 수 있는 라우팅이 없습니다.")
+    route = routes[0]
+    return route, read_only_runtime.api_key_for(route, credential)
+
+
 async def run_routed_task(
     title: str,
     prompt: str,
@@ -177,11 +191,26 @@ async def run_routed_task(
     prior_base_commit: str = "",
     is_resume: bool = False,
     profile: str = "",
+    read_only: bool = False,
+    read_only_credential: SecretStr | None = None,
 ) -> dict:
     try:
         profile = parse_profile(profile)
+        validate_read_only(read_only, profile, branch=branch_name,
+                           verify=verify() if read_only and callable(verify) else verify)
+        if read_only:
+            if is_resume or create_task_branch is not None:
+                raise ValueError("읽기 전용 작업에 브랜치 생성이나 재개를 사용할 수 없습니다.")
+            route, key = read_only_route(parent_tier, tier, profile, usage_tracker, read_only_credential)
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
+    if read_only:
+        return await read_only_runtime.run(
+            title, prompt, route=route, key=key, workspace_dir=workspace_dir, profile=profile,
+            task_id=task_id or uuid.uuid4().hex, control=control, usage_tracker=usage_tracker,
+            native_agents=native_agents, send=send, secrets=secrets, origin_client_id=origin_client_id,
+            upstream=upstream, activity=activity,
+        )
     agent_id = f"routed:{task_id or uuid.uuid4().hex[:12]}"
     original_prompt = prompt
     context_snapshot = project_context() if callable(project_context) else project_context
