@@ -6,6 +6,8 @@ import re
 import uuid
 from dataclasses import dataclass, field
 
+from packages.orchestrator import acceptance
+
 
 PROJECT_MIGRATIONS = """
 CREATE TABLE IF NOT EXISTS project_orchestration (
@@ -54,6 +56,8 @@ class ProjectCoordinator:
         self.lock = asyncio.Lock()
         self.controls: dict[str, WorkerControl] = {}
         self.answers: dict[str, asyncio.Future] = {}
+        # The latest status request per goal; an older one still checking must yield.
+        self.status_requests: dict[str, object] = {}
         self.manager = None
 
     async def load(self):
@@ -151,15 +155,28 @@ class ProjectCoordinator:
         if self.current_goal in self.state["goals"]:
             goals.append(self.state["goals"][self.current_goal])
         questions = [q for q in self.state["questions"].values() if q["status"] == "waiting"]
+        current = self.state["goals"].get(self.current_goal, {})
         snapshot = {
             "current_goal": self.current_goal,
-            "goals": _bounded_entries(goals, 6000),
+            # Outside the goal budget: a long request must not hide what is unmet.
+            **({"acceptance": acceptance.report(self.state, current, self.clean)} if current.get("acceptance") else {}),
+            "goals": _bounded_entries([self._goal_summary(goal) for goal in goals], 6000),
             "tasks": _bounded_entries(tasks, 10000),
             "questions": _bounded_entries(questions, 4000),
             "decisions": _bounded_entries(self.state["decisions"], 4000),
             "task_count": len(tasks),
         }
         return "[PROJECT STATE]\n" + json.dumps(snapshot, ensure_ascii=False)
+
+    def _goal_summary(self, goal):
+        summary = {key: value for key, value in goal.items() if key not in ("acceptance", "acceptance_check")}
+        if "verification" in goal:
+            summary["verification"] = {key: value for key, value in goal["verification"].items()
+                                       if key not in ("output", "tasks")}
+        if goal.get("acceptance"):
+            report = acceptance.report(self.state, goal, self.clean)
+            summary["acceptance"] = {"met": report["met"], "total": report["total"]}
+        return summary
 
     async def add_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify="",
                        profile="", tier="", tier_source="", read_only=False):
@@ -271,6 +288,12 @@ class ProjectCoordinator:
                 if task is None:
                     raise ValueError("알 수 없는 작업입니다.")
                 return {"status": "ok", "task": task}
+            if arguments.get("goal_id"):
+                goal = self.state["goals"].get(arguments["goal_id"])
+                if goal is None:
+                    raise ValueError("알 수 없는 목표입니다.")
+                return {"status": "ok", "goal": {**goal, **(
+                    {"acceptance_check": acceptance.report(self.state, goal, self.clean)} if goal.get("acceptance") else {})}}
             return {"status": "ok", "context": self.context()}
         if action == "answer":
             question = self.state["questions"].get(arguments.get("question_id"))
@@ -297,35 +320,7 @@ class ProjectCoordinator:
             goal = self.state["goals"].get(arguments.get("goal_id") or self.current_goal)
             if goal is None:
                 raise ValueError("알 수 없는 목표입니다.")
-            status = arguments.get("status") or goal["status"]
-            tasks = [t for t in self.state["tasks"].values() if t["goal_id"] == goal["id"]]
-            if status == "done" and any(t["status"] not in ("integrated", "cancelled", "superseded") for t in tasks):
-                raise ValueError("미통합 또는 진행 중인 작업이 있습니다.")
-            if status not in ("active", "blocked", "done"):
-                raise ValueError("지원하지 않는 목표 상태입니다.")
-            if arguments.get("verify"):
-                goal["verify"] = arguments["verify"]
-            if status == "done" and goal.get("verify"):
-                from packages.orchestrator.verification import verify
-                checked = await verify(goal["verify"], self.workspace_dir)
-                goal["verification"] = checked.as_dict()
-                if not checked.ran or not checked.passed:
-                    await self.save()
-                    raise ValueError("목표 완료 검증에 실패했습니다.")
-            if arguments.get("criteria"):
-                goal["criteria"] = self.clean(arguments["criteria"])
-                goal["revision"] += 1
-            if arguments.get("amends_request") and self.current_goal != goal["id"]:
-                source = self.state["goals"].get(self.current_goal)
-                if source is None or any(t["goal_id"] == source["id"] for t in self.state["tasks"].values()):
-                    raise ValueError("새 요청에 이미 배정된 작업이 있습니다. 해당 작업을 먼저 정리하세요.")
-                source.update(status="linked", linked_to=goal["id"])
-                self.current_goal = goal["id"]
-            goal["status"] = status
-            if status == "done":
-                for linked in self.state["goals"].values():
-                    if linked.get("linked_to") == goal["id"]:
-                        linked["status"] = "done"
+            await self._update_goal(goal, arguments)
         elif action == "control":
             task_id = arguments.get("task_id")
             task = self.state["tasks"].get(task_id)
@@ -371,3 +366,98 @@ class ProjectCoordinator:
             raise ValueError("지원하지 않는 프로젝트 작업입니다.")
         await self.save()
         return {"status": "ok", "context": self.context()}
+
+    async def _update_goal(self, goal, arguments):
+        status = arguments.get("status") or goal["status"]
+        if arguments.get("status") and status not in ("active", "blocked", "done"):
+            raise ValueError("지원하지 않는 목표 상태입니다.")
+        # Validate everything before changing anything.
+        items = goal.get("acceptance", [])
+        submitted = arguments.get("acceptance")
+        if submitted is not None:
+            submitted = acceptance.parse_items(submitted, goal["id"], self.state["tasks"], self.clean)
+        evidence = acceptance.parse_evidence(
+            arguments.get("evidence") or [], items if submitted is None else submitted, self.clean)
+        source = None
+        if arguments.get("amends_request") and self.current_goal != goal["id"]:
+            source = self.state["goals"].get(self.current_goal)
+            if source is None or any(t["goal_id"] == source["id"] for t in self.state["tasks"].values()):
+                raise ValueError("새 요청에 이미 배정된 작업이 있습니다. 해당 작업을 먼저 정리하세요.")
+
+        criteria = self.clean(arguments.get("criteria") or "") or goal["criteria"]
+        redefined = submitted is not None and submitted != [acceptance.definition(item) for item in items]
+        # Repeating the same values is a retry, not an amendment.
+        changed = criteria != goal["criteria"] or redefined or source is not None
+        goal["criteria"] = criteria
+        if changed:
+            goal["revision"] += 1
+        if submitted is not None:
+            recorded = {item["id"]: item["evidence"] for item in items if "evidence" in item}
+            items = [{**item, "revision": goal["revision"],
+                      **({"evidence": recorded[item["id"]]}
+                         if item["kind"] == "manual" and item["id"] in recorded else {})}
+                     for item in submitted]
+            goal["acceptance"] = items
+        for item in items:
+            if item["id"] in evidence:
+                item["evidence"] = {"text": evidence[item["id"]], "revision": goal["revision"],
+                                    "tasks": acceptance.task_revisions(self.state, goal)}
+        if arguments.get("verify"):
+            goal["verify"] = arguments["verify"]
+        if source is not None:
+            source.update(status="linked", linked_to=goal["id"])
+            self.current_goal = goal["id"]
+        if goal["status"] == "done" and (source is not None or redefined or (changed and items)):
+            goal["status"] = "active"
+            status = arguments.get("status") or "active"
+
+        request = object()
+        if arguments.get("status") or status == "done":
+            self.status_requests[goal["id"]] = request
+        if status == "done":
+            try:
+                await self._check_goal(goal)
+            except ValueError:
+                if goal["status"] == "done" and self.status_requests[goal["id"]] is request:
+                    goal["status"] = "active"
+                await self.save()
+                raise
+            if items:
+                goal["acceptance_check"] = acceptance.report(self.state, goal, self.clean)
+            for linked in self.state["goals"].values():
+                if linked.get("linked_to") == goal["id"]:
+                    linked["status"] = "done"
+        else:
+            goal.pop("acceptance_check", None)
+        goal["status"] = status
+
+    async def _check_goal(self, goal):
+        """Raises unless the goal may finish. Runs only the goal's own verify command."""
+        goal.pop("acceptance_check", None)
+        unmet = acceptance.blockers(self.state, goal) + acceptance.unmet_items(
+            self.state, goal, self.clean, skip_verify=True)
+        if unmet:
+            raise acceptance.GoalIncomplete(unmet)
+        if goal.get("verify"):
+            from packages.orchestrator.verification import verify
+
+            def inputs():
+                return (goal["verify"], goal["revision"], goal["status"],
+                        acceptance.task_snapshot(self.state, goal), self.status_requests[goal["id"]])
+
+            before = inputs()
+            checked = await verify(goal["verify"], self.workspace_dir)
+            if inputs() != before:
+                raise acceptance.GoalIncomplete([{
+                    "id": "", "code": "changed_during_check",
+                    "reason": "검증 중 목표나 작업이 변경되었습니다. 최신 상태를 확인한 뒤 다시 완료하세요."}])
+            goal["verification"] = {**checked.as_dict(), "revision": goal["revision"],
+                                    "tasks": acceptance.task_snapshot(self.state, goal)}
+            if not checked.ran or not checked.passed:
+                raise acceptance.GoalIncomplete([{
+                    "id": "", "code": "verification_failed",
+                    "reason": f"목표 완료 검증에 실패했습니다. {checked.reason}".strip()}])
+        # Questions and evidence may have moved while the check ran.
+        unmet = acceptance.blockers(self.state, goal) + acceptance.unmet_items(self.state, goal, self.clean)
+        if unmet:
+            raise acceptance.GoalIncomplete(unmet)

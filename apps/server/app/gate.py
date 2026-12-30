@@ -26,6 +26,7 @@ from packages.governance.subagent_scope import (
 from packages.governance.workspace import agent_state_prefixes, escaping_paths
 from packages.mcp.registry import LEAD, load_registry
 from packages.orchestrator import timeline as timeline_blocks
+from packages.orchestrator.acceptance import GoalIncomplete
 from packages.orchestrator.branch_names import conventional_problem
 from packages.orchestrator.branches import BranchError
 from packages.orchestrator.branch_store import (
@@ -216,6 +217,8 @@ class ProjectAction(BaseModel):
     question_id: str = ""
     answers: list[str | list[str]] = []
     criteria: str = ""
+    acceptance: list[dict] | None = None
+    evidence: list[dict] = []
     verify: str = ""
     status: str = ""
     operation: str = ""
@@ -233,6 +236,8 @@ async def gate_project(request: Request, body: ProjectAction,
         raise HTTPException(status_code=409, detail="no project lead for this session")
     try:
         return await session.project.action(**body.model_dump())
+    except GoalIncomplete as exc:
+        return {"status": "error", "error": str(exc), "unmet": exc.unmet}
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
 
