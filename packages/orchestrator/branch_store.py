@@ -8,6 +8,7 @@ create leaves neither.
 import contextlib
 import logging
 import os
+import re
 import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -266,6 +267,27 @@ _DISPOSABLE_IGNORED_DIRS = frozenset({
 })
 _DISPOSABLE_IGNORED_FILES = frozenset({"next-env.d.ts"})
 _DISPOSABLE_IGNORED_SUFFIXES = (".pyc", ".tsbuildinfo")
+# What creating an empty virtualenv writes. Installed packages are not listed:
+# they cannot be told apart from files somebody put there.
+_VENV_FILES = frozenset({
+    ".gitignore", ".lock", "CACHEDIR.TAG", "pyvenv.cfg",
+    "bin/activate", "bin/activate.bat", "bin/activate.csh", "bin/activate.fish",
+    "bin/activate.nu", "bin/activate.ps1", "bin/Activate.ps1", "bin/activate.xsh",
+    "bin/activate_this.py", "bin/deactivate.bat", "bin/pydoc.bat",
+})
+_VENV_LINKS = re.compile(r"lib64|bin/python(3(\.[0-9]+)?)?")
+
+
+def _is_venv_artifact(venv: Path, relative: str, mode: int) -> bool:
+    """Whether `relative` is a generated part of a real virtualenv.
+
+    The caller has already checked that no ancestor is a symlink."""
+    if stat.S_ISLNK(mode):
+        known = _VENV_LINKS.fullmatch(relative) is not None
+    else:
+        known = stat.S_ISREG(mode) and relative in _VENV_FILES
+    config = venv / "pyvenv.cfg"
+    return known and config.is_file() and not config.is_symlink()
 
 
 def _is_disposable_ignored_path(root: Path, relative: str) -> bool:
@@ -279,14 +301,12 @@ def _is_disposable_ignored_path(root: Path, relative: str) -> bool:
     parts = relative.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return False
-    if relative == DELEGATION_MARKER:
+    # The outermost special directory decides, so a cache name inside a
+    # virtualenv does not make its contents disposable.
+    container = next((i for i, part in enumerate(parts[:-1])
+                      if part == ".venv" or part in _DISPOSABLE_IGNORED_DIRS), None)
+    if relative == DELEGATION_MARKER or container is not None:
         allowed = True
-    elif any(part in _DISPOSABLE_IGNORED_DIRS for part in parts[:-1]):
-        allowed = True
-    elif ".venv" in parts[:-1]:
-        # The name alone is not proof: only a real virtualenv has this file.
-        config = root.joinpath(*parts[:parts.index(".venv") + 1], "pyvenv.cfg")
-        allowed = config.is_file() and not config.is_symlink()
     else:
         name = parts[-1]
         allowed = name in _DISPOSABLE_IGNORED_FILES or name.endswith(_DISPOSABLE_IGNORED_SUFFIXES)
@@ -302,6 +322,8 @@ def _is_disposable_ignored_path(root: Path, relative: str) -> bool:
         mode = os.lstat(root.joinpath(*parts)).st_mode
     except OSError:
         return False
+    if container is not None and parts[container] == ".venv":
+        return _is_venv_artifact(root.joinpath(*parts[:container + 1]), "/".join(parts[container + 1:]), mode)
     return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
