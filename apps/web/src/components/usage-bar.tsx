@@ -10,7 +10,15 @@ import {
   OpenCodeIcon,
   AiRouteIcon,
 } from "@/components/agent-icons";
-import { fetchUsage, syncUsage, type UsageSnapshot, type UsageWindow } from "@/lib/api";
+import {
+  fetchUsage,
+  fetchUsageReport,
+  syncUsage,
+  type UsageReport,
+  type UsageSnapshot,
+  type UsageWindow,
+} from "@/lib/api";
+import { agentName, budgetLabel, compactTokens, usdLabel } from "@/lib/agent-usage";
 import { cn } from "@/lib/utils";
 import { notify } from "@/lib/notify";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -33,22 +41,6 @@ const AGENT_ICON: Record<string, (props: AgentIconProps) => React.ReactElement> 
   cursor: CursorIcon,
   opencode: OpenCodeIcon,
 };
-
-const AGENT_NAME: Record<string, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  kimi: "Kimi Code",
-  tapie: "AI Route",
-  cursor: "Cursor",
-  opencode: "OpenCode",
-};
-
-/** "4.3M", "10.0K", "840" — the magnitude is what a status bar is read for. */
-function compactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return String(tokens);
-}
 
 /** "$12.50 / $50" for a plan capped in dollars, "" for one capped in tokens:
  *  a dollar figure is the thing you actually watch on a metered key, and a
@@ -100,6 +92,7 @@ export function UsageBar({
   // on every settings page.
   const spent = totalCostUsd > 0 || totalTokens > 0;
   const [usage, setUsage] = useState<UsageSnapshot>({});
+  const [report, setReport] = useState<UsageReport | null>(null);
   const [syncing, setSyncing] = useState(false);
   // Closed by default: this is reference, not something being watched.
   const [open, setOpen] = useState(false);
@@ -146,6 +139,17 @@ export function UsageBar({
     };
   }, [refresh]);
 
+  // The monthly ledger is only needed while the bar is expanded, and changes
+  // when a turn ends — not on every window poll.
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void fetchUsageReport()
+      .then((value) => { if (active) setReport(value); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [open, refreshKey]);
+
   // Claude only states its windows while a turn runs, so "now" costs one short
   // turn (see apps/server/app/usage_sync.py). A button, therefore, and not part
   // of the poll above.
@@ -162,7 +166,7 @@ export function UsageBar({
         // one for those agents, and the probe may have cost something anyway.
         notify.info(
           "일부만 동기화됨",
-          stale.map((result) => `${AGENT_NAME[result.agent] ?? result.agent}: ${result.reason ?? "갱신 없음"}`).join(" · "),
+          stale.map((result) => `${agentName(result.agent)}: ${result.reason ?? "갱신 없음"}`).join(" · "),
         );
       }
     } catch (e) {
@@ -260,7 +264,7 @@ export function UsageBar({
             return (
               <div key={agent} className="flex flex-wrap items-center gap-1.5">
                 <Icon className={cn("size-3.5 shrink-0", failure && "text-destructive")} aria-hidden="true" mono={!!failure} />
-                <span>{AGENT_NAME[agent] ?? agent}: 한도 정보 없음</span>
+                <span>{agentName(agent)}: 한도 정보 없음</span>
                 {failure && <span className="break-words text-destructive">직전 호출 실패: {failure}</span>}
               </div>
             );
@@ -268,11 +272,11 @@ export function UsageBar({
           return (
             <div key={agent} className="flex flex-wrap items-center gap-1.5">
               <Icon className={cn("size-3.5 shrink-0", failure && "text-destructive")} aria-hidden="true" mono={!!failure} />
-              <span>{AGENT_NAME[agent] ?? agent}</span>
+              <span>{agentName(agent)}</span>
               <span className="tabular-nums">{fiveHour.label} {percent(fiveHour.utilization)}</span>
               {fiveHour.utilization !== null && <progress className="workbench-meter w-12"
                 value={Math.min(1, Math.max(0, fiveHour.utilization))} max={1}
-                aria-label={`${AGENT_NAME[agent] ?? agent} ${fiveHour.label} 한도 사용량`} />}
+                aria-label={`${agentName(agent)} ${fiveHour.label} 한도 사용량`} />}
               {resetLabel(fiveHour.resets_at) && <span>초기화 {resetLabel(fiveHour.resets_at)}</span>}
               {longer && <span className="tabular-nums">· {longer.label} {percent(longer.utilization)}{resetLabel(longer.resets_at) ? ` · 초기화 ${resetLabel(longer.resets_at)}` : ""}</span>}
               {spentLabel(fiveHour) && <span>({spentLabel(fiveHour)})</span>}
@@ -281,6 +285,27 @@ export function UsageBar({
             </div>
           );
         })
+      )}
+
+      {/* Monthly ledger: what ANA actually measured, separate from the
+          provider's rolling windows above. Unknown cost says "미확인" rather
+          than claiming a measured zero. */}
+      {report && (
+        <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2">
+          <span>이번 달 집계</span>
+          {Object.entries(report.agents)
+            .filter(([, data]) => data.runs > 0 || data.budget.tokens !== null || data.budget.usd !== null)
+            .map(([agent, data]) => (
+              <span key={agent} className="tabular-nums">
+                {agentName(agent)} {compactTokens(data.tokens)} tok · {usdLabel(data.usd)}
+                {(data.budget.tokens !== null || data.budget.usd !== null) &&
+                  ` / ${budgetLabel(data.budget.tokens, data.budget.usd)}`}
+                {data.blocked_reason && (
+                  <span className="ml-1 text-destructive">· {data.blocked_reason}</span>
+                )}
+              </span>
+            ))}
+        </div>
       )}
 
       {/* This conversation, in two figures. The caveat that Codex and Kimi

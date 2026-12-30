@@ -270,7 +270,9 @@ def test_manual_usage_estimate_affects_routing_and_survives_restart(ladder, tmp_
     assert five["source"] == "manual"
     assert five["utilization"] == pytest.approx(0.5)
     assert decide(None, role=LEAD, usage=tracker.snapshot()).agent == "codex"
-    assert UsageTracker(five_hour_budget=1000).snapshot()["claude"]["windows"][0]["utilization"] == pytest.approx(0.4)
+    # Recorded tokens now live in the content-free ledger, so a restart keeps
+    # the same estimate + later usage rather than forgetting the 100 tokens.
+    assert UsageTracker(five_hour_budget=1000).snapshot()["claude"]["windows"][0]["utilization"] == pytest.approx(0.5)
 
 
 def test_settings_reject_unparseable_rules(client, tmp_path, monkeypatch):
