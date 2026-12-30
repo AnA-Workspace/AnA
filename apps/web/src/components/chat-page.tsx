@@ -33,6 +33,7 @@ import { clockTime, duration, timeExact } from "@/lib/format";
 import { notify } from "@/lib/notify";
 import { Composer, type ComposerHandle } from "@/components/composer";
 import { ReplyQuoteAction } from "@/components/reply-quote-action";
+import { MessageCheckpointAction } from "@/components/message-checkpoint-action";
 import { Marker, MarkerContent } from "@/components/ui/marker";
 import {
   MessageScroller,
@@ -528,6 +529,14 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
                       <div className="flex min-w-0 flex-col items-end gap-1">
                         <div className="flex items-center gap-2 text-xs tracking-wide text-muted-foreground">
                           <span>{message.internal ? "시스템" : "나"}</span>
+                          {message.checkpointId && (
+                            <MessageCheckpointAction
+                              key={message.checkpointId}
+                              threadId={sessionId}
+                              checkpointId={message.checkpointId}
+                              busy={streaming}
+                            />
+                          )}
                           {message.at ? (
                             <Tooltip>
                               <TooltipTrigger

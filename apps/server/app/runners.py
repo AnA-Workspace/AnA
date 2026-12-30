@@ -26,12 +26,14 @@ import os
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from packages.governance.session import GateRegistry, GateSession
 from packages.orchestrator.routing import allowed_agents, load_routing_table
 from packages.orchestrator.timeline import TurnTimeline, TurnTiming
 from apps.server.app.graph import CLI_INSTRUCTIONS_VERSION
+from apps.server.app.message_checkpoints import MessageCheckpoints, Scope
 
 Sink = Callable[[dict], Awaitable[None]]
 
@@ -106,6 +108,9 @@ class TurnRunner:
         container: bool = False,
         container_error: str = "",
         task_store: Optional[Callable[[str, str, dict], Awaitable[None]]] = None,
+        checkpoints: MessageCheckpoints | None = None,
+        checkpoint_workspace: str = "",
+        registered_secrets: list | None = None,
     ) -> None:
         self.thread_id = thread_id
         self.workspace_dir = workspace_dir
@@ -119,10 +124,14 @@ class TurnRunner:
         self.container = container
         self.container_error = container_error
         self.task_store = task_store
+        self.checkpoints = checkpoints
+        self.checkout_root = Path(workspace_dir).resolve()
+        self.checkpoint_workspace = checkpoint_workspace
+        self.registered_secrets = registered_secrets if registered_secrets is not None else []
         self.client_id = ""
         self.task_states: dict[tuple[str, str], tuple] = {}
 
-        self.queue: "asyncio.Queue[tuple[str, str, bool, str, float, bool, str]]" = asyncio.Queue()
+        self.queue: "asyncio.Queue[tuple[str, str, bool, str, float, bool, str, bool]]" = asyncio.Queue()
         self._accepted_ids: set[str] = set()
         self._accepted_order: deque[str] = deque(maxlen=1024)
         self.buffer: list[dict] = []
@@ -290,7 +299,7 @@ class TurnRunner:
             await project.save()
 
     async def submit(self, prompt: str, agent: str, plan_mode: bool, client_id: str = "", *,
-                     internal: bool = False, tier: str = "") -> bool:
+                     internal: bool = False, tier: str = "", checkpoint: bool = False) -> bool:
         """Queues a turn. Queued rather than run inline, so concurrent messages
         are processed in order instead of interrupting the turn in flight."""
         if client_id in self._accepted_ids:
@@ -311,14 +320,15 @@ class TurnRunner:
         # The queue records submission time; the prompt frame records when
         # the work actually starts.
         self._idle_since = None
-        await self.queue.put((prompt, agent, plan_mode, client_id or uuid.uuid4().hex, time.time(), internal, tier))
+        await self.queue.put((prompt, agent, plan_mode, client_id or uuid.uuid4().hex,
+                              time.time(), internal, tier, checkpoint and not internal))
         await self.broadcast_queue()
         return True
 
     def queue_frame(self) -> dict:
         return {"type": "queue", "items": [
             {"text": prompt, "agent": agent, "client_id": ident, "started_at": started}
-            for prompt, agent, _plan, ident, started, internal, _tier in self.queue._queue if not internal
+            for prompt, agent, _plan, ident, started, internal, _tier, _checkpoint in self.queue._queue if not internal
         ]}
 
     async def broadcast_queue(self) -> None:
@@ -426,7 +436,11 @@ class TurnRunner:
                 timing = self.config["configurable"].get("turn_timing")
                 if timing is not None and event.get("type") in TURN_END_FRAMES and "duration_ms" not in event:
                     event = {**event, "duration_ms": timing.finish()}
-                await self.emit(event)
+                terminal = self.config["configurable"].get("checkpoint_terminal")
+                if terminal is not None and event.get("type") in TURN_END_FRAMES:
+                    terminal.append(event)
+                else:
+                    await self.emit(event)
             if getattr(self.gate_session, "project", None) is not None and not had_error:
                 await self.gate_session.project.acknowledge()
         finally:
@@ -437,11 +451,27 @@ class TurnRunner:
     async def _relay(self) -> None:
         try:
             while not self.closed:
-                prompt, agent, plan_mode, ident, _queued_at, internal, tier = await self.queue.get()
+                prompt, agent, plan_mode, ident, _queued_at, internal, tier, checkpoint = await self.queue.get()
                 timing = TurnTiming()
+                store = self.checkpoints
+                root = self.checkout_root
+                activity = uuid.uuid4().hex
+                checkpoint_id = activity if checkpoint and store and self.checkpoint_workspace else ""
+                scope = Scope(self.checkpoint_workspace, self.thread_id, root)
+                terminal: list[dict] = []
+                entered = False
+                capturing = False
+                delegated_before = False
+                interrupted = False
+
+                def secrets() -> tuple[bytes, ...]:
+                    return tuple(secret.value.encode() for secret in self.registered_secrets if secret.value)
+
                 self.client_id = ident
                 self.config["configurable"].update(
                     client_id=ident, internal_turn=internal, tier=tier, turn_timing=timing,
+                    checkpoint_id=checkpoint_id,
+                    checkpoint_terminal=terminal if checkpoint_id else None,
                 )
                 self.gate_session.reporting_delegations = internal
                 # Each turn is its own task so a cancel can stop that one turn
@@ -449,7 +479,23 @@ class TurnRunner:
                 started_event = asyncio.Event()
 
                 async def run_after_announcement():
+                    nonlocal entered, capturing, delegated_before
                     await started_event.wait()
+                    if store is not None:
+                        restore = store.restores.get(root)
+                        if restore is not None:
+                            with contextlib.suppress(Exception):
+                                await asyncio.shield(restore)
+                        store.enter_turn(root, activity)
+                        entered = True
+                        delegated_before = bool(self.gate_session.active_delegations)
+                        if checkpoint_id:
+                            try:
+                                await asyncio.to_thread(store.capture_before, scope, checkpoint_id, secrets())
+                            except Exception:
+                                logging.getLogger(__name__).warning("Could not save the pre-turn checkpoint")
+                            else:
+                                capturing = True
                     await self._run_turn(prompt, agent, plan_mode)
 
                 self.current_turn_task = asyncio.create_task(run_after_announcement())
@@ -458,6 +504,7 @@ class TurnRunner:
                 self.gate_session.current_agent = agent
                 await self.emit({"type": "prompt", "text": prompt, "agent": agent,
                                  "client_id": ident, "started_at": timing.started_at,
+                                 **({"checkpoint_id": checkpoint_id} if checkpoint_id else {}),
                                  **({"internal": True} if internal else {})})
                 await self.broadcast_queue()
                 started_event.set()
@@ -465,6 +512,7 @@ class TurnRunner:
                     await self.current_turn_task
                 except asyncio.CancelledError:
                     if not self.cancel_requested.is_set():
+                        interrupted = True
                         raise  # the runner itself is being closed
                     self.cancel_requested.clear()
                     await self._stop_adapters(keep_workers=bool(self.gate_session.active_delegations))
@@ -475,7 +523,8 @@ class TurnRunner:
                                 "is_error": True, "agent": agent_task.get("agent"),
                                 "task": dict(agent_task),
                             })
-                    await self.emit(
+                    terminal.clear()
+                    terminal.append(
                         {
                             "type": "cancelled",
                             "duration_ms": timing.finish(),
@@ -486,7 +535,10 @@ class TurnRunner:
                         }
                     )
                 except Exception as exc:  # noqa: BLE001 - one broken turn must not strand the queue
-                    await self.emit(
+                    if capturing:
+                        await self._stop_adapters(keep_workers=bool(self.gate_session.active_delegations))
+                    terminal.clear()
+                    terminal.append(
                         {
                             "type": "error",
                             "duration_ms": timing.finish(),
@@ -499,9 +551,26 @@ class TurnRunner:
                 finally:
                     if self.current_turn_task is not None and not self.current_turn_task.done():
                         self.current_turn_task.cancel()
+                    if store is not None and entered:
+                        try:
+                            if capturing:
+                                try:
+                                    await asyncio.to_thread(
+                                        store.capture_after, scope, checkpoint_id, secrets(),
+                                        blocked=lambda: interrupted or delegated_before or activity in store.overlaps
+                                        or bool(self.gate_session.active_delegations),
+                                    )
+                                except Exception:
+                                    logging.getLogger(__name__).warning("Could not save the post-turn checkpoint")
+                        finally:
+                            store.leave_turn(root, activity)
+                    for frame in terminal:
+                        await self.emit(frame)
                     self.current_turn_task = None
                     self.current_turn_agent = None
                     self.config["configurable"].pop("turn_timing", None)
+                    self.config["configurable"].pop("checkpoint_terminal", None)
+                    self.config["configurable"].pop("checkpoint_id", None)
                     self.gate_session.reporting_delegations = False
                     if not self.busy and not self.sinks:
                         self._idle_since = time.monotonic()
@@ -576,6 +645,14 @@ class RunnerRegistry:
 
     def put(self, runner: TurnRunner) -> None:
         self._runners[runner.thread_id] = runner
+
+    def checkout_busy(self, root: Path) -> bool:
+        # Detached workers can integrate into another checkout. Their active
+        # lease does not always have a branch runner yet.
+        return bool(self.external_frames) or any(
+            runner.gate_session.active_delegations or (runner.checkout_root == root and runner.busy)
+            for runner in self._runners.values()
+        )
 
     async def publish_external(self, thread_id: str, frame: dict) -> None:
         """Show a delegated worker in its branch conversation as it runs."""
