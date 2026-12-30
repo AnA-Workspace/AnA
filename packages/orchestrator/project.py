@@ -60,6 +60,7 @@ class ProjectCoordinator:
         self.status_requests: dict[str, object] = {}
         self.manager = None
         self.on_task_change = None
+        self.subdelegation = None
 
     async def task_changed(self, task_id, phase=None, *, revision=None, attempt=None):
         """Persist and publish a relay transition, independently of worker output.
@@ -104,7 +105,8 @@ class ProjectCoordinator:
                             task["status"] = "interrupted"
                             previous = task.get("progress", {})
                             task["progress"] = {**previous, "phase": "interrupted", "sequence": previous.get("sequence", 0) + 1}
-                            interrupted.append(task)
+                            if not task.get("parent_task_id"):
+                                interrupted.append(task)
             self.current_goal = next((g["id"] for g in reversed(list(self.state["goals"].values()))
                                       if g["status"] == "active"), "")
             for question in self.state["questions"].values():
@@ -205,8 +207,16 @@ class ProjectCoordinator:
         return summary
 
     async def add_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify="",
-                       profile="", tier="", tier_source="", read_only=False):
+                       profile="", tier="", tier_source="", read_only=False, allow_subdelegation=False):
         await self.load()
+        self.register_task(task_id, title, prompt, goal_id, needs, priority, workspace_id=workspace_id,
+                           verify=verify, profile=profile, tier=tier, tier_source=tier_source,
+                           read_only=read_only, allow_subdelegation=allow_subdelegation)
+        await self.save()
+
+    def register_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify="",
+                      profile="", tier="", tier_source="", read_only=False, allow_subdelegation=False,
+                      lineage=None):
         goal = self.state["goals"].get(goal_id)
         if goal is None or goal["status"] != "active":
             raise ValueError("진행 중인 목표 ID가 필요합니다. project_state로 확인하세요.")
@@ -245,7 +255,10 @@ class ProjectCoordinator:
         self.state["tasks"][task_id].update({key: value for key, value in (
             ("profile", profile), ("tier", tier), ("tier_source", tier_source),
         ) if value})
-        await self.save()
+        if allow_subdelegation:
+            self.state["tasks"][task_id]["allow_subdelegation"] = True
+        if lineage:
+            self.state["tasks"][task_id].update(lineage)
 
     def assigned_role(self, workspace_id):
         """Profile and explicit tier of the latest task on this branch, so a
@@ -276,7 +289,8 @@ class ProjectCoordinator:
             task["status"] = "superseded"
         task["output"] = self.clean(result.get("output", ""))[-4000:]
         await self.task_changed(task_id)
-        await self.emit_event(task["goal_id"], "worker_result", task)
+        if not task.get("parent_task_id"):
+            await self.emit_event(task["goal_id"], "worker_result", task)
 
     async def ask(self, agent_id, questions):
         task_id = agent_id.removeprefix("routed:")
@@ -354,6 +368,8 @@ class ProjectCoordinator:
             if task is None:
                 raise ValueError("알 수 없는 작업입니다.")
             operation = arguments.get("operation")
+            if task.get("parent_task_id"):
+                raise ValueError("읽기 전용 조사 작업은 상위 작업을 통해 제어하세요.")
             if operation == "update":
                 if task["status"] not in ("queued", "running", "waiting"):
                     raise ValueError("종료된 작업은 새 후속 작업으로 위임하세요.")
@@ -373,12 +389,16 @@ class ProjectCoordinator:
                         if future is not None and not future.done():
                             future.cancel()
                 task.update(revision=control.revision, prompt=instruction)
+                if self.subdelegation:
+                    self.subdelegation.revoke(parent_task_id=task_id)
                 await self.task_changed(task_id, "revising", attempt=1)
             elif operation == "cancel":
                 running = self.manager.by_id.get(task_id)
                 if running is not None and not running.done():
                     running.cancel()
                 task["status"] = "cancelled"
+                if self.subdelegation:
+                    self.subdelegation.revoke(parent_task_id=task_id)
                 for question_id, question in self.state["questions"].items():
                     if question["task_id"] == task_id and question["status"] == "waiting":
                         question["status"] = "cancelled"
@@ -420,6 +440,8 @@ class ProjectCoordinator:
         goal["criteria"] = criteria
         if changed:
             goal["revision"] += 1
+            if self.subdelegation:
+                self.subdelegation.revoke(goal_id=goal["id"])
         if submitted is not None:
             recorded = {item["id"]: item["evidence"] for item in items if "evidence" in item}
             items = [{**item, "revision": goal["revision"],
@@ -459,6 +481,8 @@ class ProjectCoordinator:
         else:
             goal.pop("acceptance_check", None)
         goal["status"] = status
+        if self.subdelegation and status != "active":
+            self.subdelegation.revoke(goal_id=goal["id"])
 
     async def _check_goal(self, goal):
         """Raises unless the goal may finish. Runs only the goal's own verify command."""

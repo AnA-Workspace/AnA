@@ -174,20 +174,25 @@ async def supervise(
     budgets = [value for value in (idle_timeout if watching_idle else 0, wall_timeout) if value > 0]
     poll = max(0.05, min([poll_seconds, *budgets]))
     started = time.monotonic()
-    while True:
-        done, _ = await asyncio.wait({task}, timeout=poll)
-        if done:
-            # Awaited rather than .result(): a cancelled turn has to propagate
-            # CancelledError from here too.
-            return await task
-        if watching_idle:
-            idle_for = tracker.idle_seconds(key)
-            if idle_for > idle_timeout:
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll)
+            if done:
+                # Awaited rather than .result(): a cancelled turn has to propagate
+                # CancelledError from here too.
+                return await task
+            if watching_idle:
+                idle_for = tracker.idle_seconds(key)
+                if idle_for > idle_timeout:
+                    await _cancel(task)
+                    raise IdleTimeout(idle_for)
+            if wall_timeout > 0 and (time.monotonic() - started) > wall_timeout:
                 await _cancel(task)
-                raise IdleTimeout(idle_for)
-        if wall_timeout > 0 and (time.monotonic() - started) > wall_timeout:
+                raise WallTimeout(time.monotonic() - started)
+    except asyncio.CancelledError:
+        if not task.done():
             await _cancel(task)
-            raise WallTimeout(time.monotonic() - started)
+        raise
 
 
 async def _cancel(task: asyncio.Task) -> None:

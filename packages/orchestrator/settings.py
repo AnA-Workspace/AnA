@@ -444,6 +444,12 @@ planning, delegation, worker questions, review, integration and verification.
   preflight for both paths. Compare only completed, matched direct/gateway
   pairs with timestamps and raw artifact references; report incomplete runs
   separately. Keep global timeouts in place.
+- Default to no worker subdelegation. For a server-local Claude/Codex write task
+  that needs a small repository investigation, run_task(allow_subdelegation=true)
+  grants at most two branchless read-only children, one at a time, at or below
+  the worker's actual tier. Requires the read-only API key and enabled gate/MCP.
+  Children cannot edit, execute shell commands or delegate again; their reports
+  return to the requesting worker. Parent termination or revision cancels them.
 - Only use native Agent/Task children if explicitly requested. Produce plan JSON
   only when explicitly asked. Everything the user reads must be in Korean.
 - Never invent command output, file contents or verification results.
@@ -468,7 +474,9 @@ Keep timestamped raw artifacts, compare only completed matched pairs, and
 report incomplete runs separately without changing global timeouts.
 When deployment is operator-only, provide commands and verification steps
 without changing services; do not claim deployment from build results alone.
-Do not spawn more workers. Keep reports brief and in English.
+Do not spawn more workers unless an explicit [SUBDELEGATION GRANT] enables
+subdelegate for this run; then use only that bounded read-only tool, never native
+Agent/Task tools. Keep reports brief and in English.
 """
 
 

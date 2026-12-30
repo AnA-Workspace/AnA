@@ -199,7 +199,7 @@ async def test_responses_missing_round_keeps_subtotal_partial_until_ack(monkeypa
     monkeypatch.setattr(read_only.repo_reader, "call", AsyncMock(return_value="evidence"))
     with usage_run(tracker, "codex", kind="read_only") as measurement:
         await read_only._investigate(
-            SimpleNamespace(model="m", effort=None), "test", SimpleNamespace(commit="snapshot"),
+            SimpleNamespace(model="m", effort=None), "test", SimpleNamespace(commit="snapshot", ancestry_only=False),
             "reviewer", "inspect", (), lambda s: s, lambda _: asyncio.sleep(0), measurement,
         )
         measurement.result = True

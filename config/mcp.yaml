@@ -118,6 +118,24 @@ servers:
     roles: [lead]
     enabled: true
 
+  # Subdelegation — a *worker* asking for one branchless read-only research
+  # child while its own task runs (packages/mcp/servers/subdelegate.py).
+  #
+  # Listed for workers, but not handed to every worker: wiring.py leaves this
+  # entry out unless the lead started that task with allow_subdelegation, and
+  # /gate/subdelegate plus the gate's tool-call check both refuse a worker
+  # without a live grant. Two independent refusals, because the config alone
+  # would only be a fence around a resumed session.
+  - name: subdelegate
+    description: "상위 워커가 읽기 전용 조사 하위 작업을 위임·조회한다 (ANA 자체 서버)"
+    command: python
+    args: ["-m", "packages.mcp.servers.subdelegate"]
+    env:
+      PYTHONPATH: "/app"
+      PYTHONUNBUFFERED: "1"
+    roles: [worker]
+    enabled: true
+
   # ⑦ Branch — the agent managing its project's feature branches.
   #
   # Scoped to the project the conversation belongs to, the way `schedule` is
