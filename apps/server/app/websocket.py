@@ -1640,7 +1640,10 @@ async def _build_runner(
             if read_only:
                 if role != "lead" or container_prefix or container_spec or container_error:
                     raise ValueError("읽기 전용 작업은 리드의 서버 로컬 Git 작업 공간에서만 실행할 수 있습니다.")
-                read_only_route(gate_session.current_tier, tier, profile, app.state.usage_tracker)
+                read_only_route(
+                    gate_session.current_tier, tier, profile, app.state.usage_tracker,
+                    getattr(app.state, "_read_only_api_key", None),
+                )
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
         await coordinator.load()
@@ -1791,6 +1794,7 @@ async def _build_runner(
                 branch_send=app.state.runners.publish_external,
                 name=name, branch_name=branch_name, parent_tier=parent_tier, tier=worker_tier,
                 profile=worker_profile, read_only=read_only,
+                read_only_credential=getattr(app.state, "_read_only_api_key", None) if read_only else None,
                 parent_agent=parent_agent, parent_model=parent_model, parent_effort=parent_effort,
                 verify=lambda: record.get("verify", ""), task_id=new_task_id, control=coordinator.controls[new_task_id],
                 project_context=coordinator.context, upstream=tuple(upstream),

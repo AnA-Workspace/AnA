@@ -7,6 +7,8 @@ import uuid
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
+from pydantic import SecretStr
+
 from apps.server.app.graph import _run_worker, attribute
 from apps.server.app import read_only as read_only_runtime
 from packages.governance.secrets import mask as mask_secrets
@@ -145,7 +147,7 @@ class DelegationManager:
             self.condition.notify_all()
 
 
-def read_only_route(parent_tier, tier, profile, usage_tracker):
+def read_only_route(parent_tier, tier, profile, usage_tracker, credential: SecretStr | None):
     _, candidates = load_routing_table().delegation_routes(
         parent_tier=parent_tier, override=tier, profile=profile, usage=usage_tracker.snapshot(),
     )
@@ -153,7 +155,7 @@ def read_only_route(parent_tier, tier, profile, usage_tracker):
     if not routes:
         raise ValueError("읽기 전용 작업에 사용할 수 있는 라우팅이 없습니다.")
     route = routes[0]
-    return route, read_only_runtime.api_key_for(route)
+    return route, read_only_runtime.api_key_for(route, credential)
 
 
 async def run_routed_task(
@@ -190,6 +192,7 @@ async def run_routed_task(
     is_resume: bool = False,
     profile: str = "",
     read_only: bool = False,
+    read_only_credential: SecretStr | None = None,
 ) -> dict:
     try:
         profile = parse_profile(profile)
@@ -198,7 +201,7 @@ async def run_routed_task(
         if read_only:
             if is_resume or create_task_branch is not None:
                 raise ValueError("읽기 전용 작업에 브랜치 생성이나 재개를 사용할 수 없습니다.")
-            route, key = read_only_route(parent_tier, tier, profile, usage_tracker)
+            route, key = read_only_route(parent_tier, tier, profile, usage_tracker, read_only_credential)
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
     if read_only:

@@ -2,9 +2,9 @@
 
 import asyncio
 import json
-import os
 
 from httpx import AsyncClient, HTTPStatusError, RequestError
+from pydantic import SecretStr
 
 from packages.adapters.env_builder import READ_ONLY_API_KEY_ENV as API_KEY_ENV
 from packages.governance.secrets import Secret, mask
@@ -23,12 +23,12 @@ FUNCTIONS = [
 ]
 
 
-def api_key_for(route) -> str:
+def api_key_for(route, credential: SecretStr | None) -> str:
     if route.agent != "codex" or not route.model:
         raise ValueError(
             "읽기 전용 작업은 API 모델이 명시된 Codex 라우팅만 지원합니다. 사용 가능한 tier를 지정하세요."
         )
-    key = os.environ.get(API_KEY_ENV, "").strip()
+    key = credential.get_secret_value() if credential is not None else ""
     if not key:
         raise ValueError(f"읽기 전용 작업을 실행하려면 서버에 {API_KEY_ENV} 설정이 필요합니다.")
     return key
@@ -54,6 +54,7 @@ async def _investigate(route, key, reader, profile, instruction, upstream, clean
             "Report missing evidence and checks you could not run."
         ),
         "store": False,
+        "include": ["reasoning.encrypted_content"],
         "tools": FUNCTIONS,
         "parallel_tool_calls": False,
         "max_output_tokens": 8192,

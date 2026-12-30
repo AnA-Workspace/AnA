@@ -1,18 +1,24 @@
 """Branchless workers through MCP, the gate, the live runner and real Git."""
 import asyncio
 import json
+import os
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import dotenv
 import httpx
 import pytest
 import yaml
+from fastapi import FastAPI
+from pydantic import SecretStr
 
-from apps.server.app import read_only, websocket
+from apps.server.app import read_only, websocket, workspace_git
 from apps.server.tests.test_agent_profiles import Project
 from apps.server.tests.test_delegation import _git
 from packages.adapters.env_builder import build_codex_env
 from packages.governance.secrets import Secret
 from packages.mcp.servers import delegate
 from packages.mcp.servers.repo_reader import Reader, call
+from packages.orchestrator.verification import verify
 
 API_KEY = "test-only-provider-key"
 REGISTERED_SECRET = "test-only-registered-secret"
@@ -47,7 +53,6 @@ async def readonly_project(tmp_path, monkeypatch):
         {"agent": "claude", "tier": "Medium", "model": "fallback"},
     ]}))
     monkeypatch.setenv("ANA_ROUTING_RULES", str(rules))
-    monkeypatch.setenv(read_only.API_KEY_ENV, API_KEY)
     project = Project(tmp_path, monkeypatch)
     build_runner = websocket._build_runner
 
@@ -59,6 +64,7 @@ async def readonly_project(tmp_path, monkeypatch):
     # Fails closed if a test unexpectedly reaches the model.
     provider(monkeypatch, lambda request: pytest.fail("unexpected API request"))
     await project.start()
+    project.app.state._read_only_api_key = SecretStr(API_KEY)
     await project.coordinator.prepare_turn("Investigate", "goal", False)
     yield project
     await project.runner.close()
@@ -97,12 +103,14 @@ async def test_branchless_repository_investigation(readonly_project, monkeypatch
         (tool_call("shell", command="touch SHOULD-NOT-RUN"), "unknown tool"),
     ]
     payloads = []
+    replay = [{"role": "user", "content": REQUEST["prompt"]}]
 
     def handler(request):
         assert str(request.url) == read_only.RESPONSES_URL
         assert request.headers["Authorization"] == f"Bearer {API_KEY}"
         body = json.loads(request.content)
         assert body["store"] is False and "previous_response_id" not in body
+        assert body["include"] == ["reasoning.encrypted_content"]
         assert body["model"] == "api-review-model" and body["reasoning"] == {"effort": "medium"}
         assert set(tool["name"] for tool in body["tools"]) == {"list_files", "read_file", "search", "history", "diff"}
         for forbidden in ("outside-secret", "dotenv-secret", "untracked-secret", "uncommitted text",
@@ -111,12 +119,21 @@ async def test_branchless_repository_investigation(readonly_project, monkeypatch
         index = len(payloads)
         payloads.append(body)
         if index:
-            assert operations[index - 1][1] in body["input"][-1]["output"]
+            result = body["input"][-1]
+            assert result["type"] == "function_call_output" and result["call_id"] == f"call_{index - 1}"
+            assert operations[index - 1][1] in result["output"]
+            replay.append(result)
             if index == 1:
-                assert ".env" not in body["input"][-1]["output"]
+                assert ".env" not in result["output"]
+        assert body["input"] == replay
         if index == len(operations):
             return response(message("DOC with spaces.md:1 — committed evidence"))
-        return response(operations[index][0])
+        reasoning = {"type": "reasoning", "id": f"rs_{index}", "summary": [],
+                     "encrypted_content": f"mock-encrypted-reasoning-{index}"}
+        call_item = {**operations[index][0], "id": f"fc_{index}", "call_id": f"call_{index}",
+                     "status": "completed"}
+        replay.extend([reasoning, call_item])
+        return response(reasoning, call_item)
 
     monkeypatch.setattr(read_only, "MAX_CALLS", len(operations))
     provider(monkeypatch, handler)
@@ -170,13 +187,68 @@ def test_read_only_api_key_is_not_inherited_by_cli():
     assert read_only.API_KEY_ENV not in build_codex_env({read_only.API_KEY_ENV: API_KEY})
 
 
+async def test_server_startup_keeps_key_out_of_verification_and_workspace_git(readonly_project, monkeypatch):
+    monkeypatch.setattr(dotenv, "load_dotenv", Mock())
+    from apps.server.app import main
+
+    pool = MagicMock()
+    pool.close = AsyncMock()
+    pool.connection.return_value.__aenter__.return_value.execute = AsyncMock()
+
+    async def create_pool(_):
+        assert read_only.API_KEY_ENV not in os.environ
+        return pool
+
+    monkeypatch.setattr(main, "create_pool", create_pool)
+    for step in (
+        "run_migrations", "run_audit_migrations", "run_secret_migrations",
+        "run_workspace_migrations", "run_schedules_migrations", "ensure_self_workspace",
+    ):
+        monkeypatch.setattr(main, step, AsyncMock())
+    saver = MagicMock()
+    saver.__aenter__.return_value.setup = AsyncMock()
+    monkeypatch.setattr(main.AsyncPostgresSaver, "from_conn_string", Mock(return_value=saver))
+    monkeypatch.setattr(main, "EmbeddingModel", Mock())
+    monkeypatch.setattr(main, "build_graph", Mock())
+    monkeypatch.setattr(main.Tracer, "from_env", Mock())
+    monkeypatch.setattr(main.scheduler, "start", Mock())
+    monkeypatch.setattr(main.scheduler, "stop", AsyncMock())
+    monkeypatch.setattr(main, "start_discord_bridge", Mock(return_value=None))
+
+    project = readonly_project
+    startup_app = FastAPI()
+    monkeypatch.setenv(read_only.API_KEY_ENV, f" {API_KEY} ")
+    monkeypatch.setenv("ANA_TEST_CHILD_MARKER", "inherited")
+    command = (
+        f'test -z "${{{read_only.API_KEY_ENV}+set}}"'
+        ' && test "$ANA_TEST_CHILD_MARKER" = inherited'
+    )
+
+    def handler(request):
+        assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+        assert API_KEY not in request.content.decode()
+        return response(message("Authorized investigation"))
+
+    provider(monkeypatch, handler)
+    async with main.lifespan(startup_app):
+        credential = startup_app.state._read_only_api_key
+        assert API_KEY not in repr(credential)
+        result = await verify(command, str(project.repo))
+        assert result.ran and result.passed, result
+        await workspace_git.git(str(project.repo), "-c", f"alias.check-env=!{command}", "check-env")
+        project.app.state._read_only_api_key = credential
+        task = await project.finish(await project.run_task(**REQUEST))
+        assert task["status"] == "integrated" and task["output"] == "Authorized investigation"
+
+
 async def test_absent_api_key_and_provider_error_fail_closed(readonly_project, monkeypatch):
     project = readonly_project
-    monkeypatch.delenv(read_only.API_KEY_ENV)
+    credential = project.app.state._read_only_api_key
+    project.app.state._read_only_api_key = SecretStr("")
     rejected = await project.run_task(**REQUEST)
     assert rejected["status"] == "error" and read_only.API_KEY_ENV in rejected["error"]
     assert not project.coordinator.state["tasks"]
-    monkeypatch.setenv(read_only.API_KEY_ENV, API_KEY)
+    project.app.state._read_only_api_key = credential
     calls = []
 
     def handler(request):
@@ -267,9 +339,11 @@ async def test_queued_read_only_task_revalidates_route_after_dependency(readonly
     downstream = await project.run_task(**{**REQUEST, "prompt": "Review prerequisite changes"},
                                         needs=[upstream["task_id"]])
     assert project.task(downstream)["status"] == "queued"
-    monkeypatch.delenv(read_only.API_KEY_ENV)
+    rules = {"lead": [{"agent": "claude", "model": "fallback", "tier": "Extra"}]}
+    path = project.repo.parent / "routing.yaml"
+    path.write_text(yaml.safe_dump(rules))
     release.set()
     task = await project.finish(downstream)
     assert project.task(upstream)["status"] == "integrated"
-    assert task["status"] == "error" and read_only.API_KEY_ENV in task["error"]
+    assert task["status"] == "error" and "Codex" in task["error"]
     assert len(calls) == 1 and not project.branches and not project.calls
