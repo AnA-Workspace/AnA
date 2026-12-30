@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -94,6 +95,112 @@ def test_dirty_staged_new_and_deleted_files_survive_restart(checkout):
     assert store.preview(scope, turn)["status"] == "restored"
     with pytest.raises(checkpoints.CheckpointError):
         store.restore(scope, turn)
+
+
+@pytest.mark.parametrize("source", ["root", "nested", "ignored directory", "info", "core.excludesFile", "xdg"])
+def test_ignore_rule_changes_cannot_expose_existing_files_to_restore(checkout, tmp_path, monkeypatch, source):
+    scope, store = checkout
+    root = scope.root
+    path = root / "ignored.txt"
+    rules = root / ".gitignore"
+    pattern = "ignored.txt\n"
+    if source == "nested":
+        path = root / "nested/private.txt"
+        rules = root / "nested/.gitignore"
+        pattern = "private.txt\n"
+    elif source == "ignored directory":
+        path = root / "opaque/deep/private.txt"
+        path.parent.mkdir(parents=True)
+        pattern = "opaque/\n"
+    elif source == "info":
+        path = root / "local.txt"
+        rules = root / ".git/info/exclude"
+        pattern = "local.txt\n"
+    elif source == "core.excludesFile":
+        path = root / "global.txt"
+        rules = tmp_path / "global-excludes"
+        pattern = "global.txt\n"
+        git(root, "config", "core.excludesFile", str(rules))
+    elif source == "xdg":
+        path = root / "global.txt"
+        rules = tmp_path / "config/git/ignore"
+        rules.parent.mkdir(parents=True)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(rules.parent.parent))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        pattern = "global.txt\n"
+    rules.write_text(pattern)
+    path.write_text("formerly ignored private payload\n")
+    assert git(root, "check-ignore", "--", str(path)).strip()
+    read = checkpoints._read
+
+    def no_ignored_content(fd, name, *args, exclude=False):
+        assert name != path.name or exclude
+        return read(fd, name, *args, exclude=exclude)
+
+    monkeypatch.setattr(checkpoints, "_read", no_ignored_content)
+
+    def edit():
+        rules.write_text("")
+        (root / "file.txt").write_text("agent edit\n")
+
+    turn = record(scope, store, edit)
+    assert store.preview(scope, turn)["status"] == "unavailable"
+    assert b"formerly ignored private payload" not in (store.directory / "messages.sqlite3").read_bytes()
+    with pytest.raises(checkpoints.CheckpointError):
+        store.restore(scope, turn)
+    assert path.read_text() == "formerly ignored private payload\n"
+    assert (root / "file.txt").read_text() == "agent edit\n"
+
+
+def test_new_paths_restore_without_traversing_ignored_trees(checkout, monkeypatch):
+    scope, store = checkout
+    root = scope.root
+    (root / ".gitignore").write_text("opaque/\n")
+    opaque = root / "opaque"
+    opaque.mkdir()
+    for i in range(20):
+        (opaque / str(i)).touch()
+    monkeypatch.setattr(checkpoints, "MAX_DIRECTORY_ENTRIES", 10)
+    new_dir = root / "new/deep"
+    new_files = [root / "nested/new.txt", new_dir / "new.txt"]
+
+    def edit():
+        new_dir.mkdir(parents=True)
+        for path in new_files:
+            path.write_text("new content\n")
+
+    turn = record(scope, store, edit)
+    assert store.preview(scope, turn)["status"] == "ready"
+    assert store.restore(scope, turn) == 2
+    assert all(not path.exists() for path in new_files)
+    assert len(list(opaque.iterdir())) == 20
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_legacy_checkpoints_cannot_restore_deletions_without_absence_proof(checkout, pending):
+    scope, store = checkout
+    turn = uuid4().hex
+    store.capture_before(scope, turn, ())
+    path = scope.root / "new.txt"
+    path.write_text("must stay\n")
+    if not pending:
+        store.capture_after(scope, turn, ())
+    with sqlite3.connect(store.directory / "messages.sqlite3") as conn:
+        if pending:
+            baseline = json.loads(conn.execute("SELECT baseline FROM checkpoints").fetchone()[0])
+            del baseline["inventory"]
+            conn.execute("UPDATE checkpoints SET baseline=?", (json.dumps(baseline),))
+        else:
+            identity = json.loads(conn.execute("SELECT git FROM checkpoints").fetchone()[0])
+            conn.execute("UPDATE checkpoints SET git=?", (json.dumps(identity[:2]),))
+    if pending:
+        store.capture_after(scope, turn, ())
+    preview = store.preview(scope, turn)
+    assert preview["status"] == ("unavailable" if pending else "conflict")
+    assert preview["reason"] == checkpoints.ABSENCE_REQUIRED
+    with pytest.raises(checkpoints.CheckpointError):
+        store.restore(scope, turn)
+    assert path.read_text() == "must stay\n"
 
 
 @pytest.mark.parametrize("subsequent", ["rewrite", "same bytes", "symlink", "index", "ignore rule"])
@@ -210,7 +317,7 @@ def test_checkout_path_and_private_directory_guard(checkout):
     assert store.preview(scope, turn)["status"] == "unavailable"
 
 
-@pytest.mark.parametrize("limit", ["MAX_GIT_BYTES", "MAX_SNAPSHOT_BYTES", "MAX_CHANGED_BYTES"])
+@pytest.mark.parametrize("limit", ["MAX_GIT_BYTES", "MAX_SNAPSHOT_BYTES", "MAX_CHANGED_BYTES", "MAX_DIRECTORY_ENTRIES"])
 def test_exceeding_a_budget_fails_closed(checkout, monkeypatch, limit):
     scope, store = checkout
     monkeypatch.setattr(checkpoints, limit, 1)

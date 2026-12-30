@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,7 @@ MAX_FILE_BYTES = 256 * 1024
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_CHANGED_BYTES = 8 * 1024 * 1024
 MAX_PATHS = 6_000
+MAX_DIRECTORY_ENTRIES = 12_000
 MAX_GIT_BYTES = 8 * 1024 * 1024
 KEEP_CHECKPOINTS = 12
 MAX_PREVIEW_BYTES = 24 * 1024
@@ -35,6 +37,7 @@ MAX_DIFF_LINES = 4_000
 DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 ACTIVE = "이 작업 공간에서 다른 작업이 진행 중입니다."
 OMISSIONS = "Git 무시 파일, 비밀 파일, 바이너리, 링크 및 크기 제한을 넘는 파일은 복원 대상에서 제외됩니다."
+ABSENCE_REQUIRED = "턴 전에 파일이 없었는지 확인할 수 없어 복원할 수 없습니다."
 
 
 class CheckpointError(Exception):
@@ -243,6 +246,58 @@ def _contents(entry: dict | None) -> bytes:
     return base64.b64decode(entry["data"]) if entry is not None else b""
 
 
+def _entry_key(path: str) -> str:
+    # Treat case and normalization aliases as potential collisions.
+    folded = unicodedata.normalize("NFKD", path.casefold())
+    return hashlib.sha256(os.fsencode(folded)).hexdigest()
+
+
+def _directory_inventory(root_fd: int, paths: set[str]) -> dict:
+    """Record entry names without reading files or descending into opaque trees."""
+    ancestors = set()
+    for path in paths:
+        parent = path.rpartition("/")[0]
+        while parent and parent not in ancestors:
+            ancestors.add(parent)
+            parent = parent.rpartition("/")[0]
+
+    entries, directories = set(), set()
+    count = 0
+
+    def scan(fd: int, directory: str) -> None:
+        nonlocal count
+        before = _stamp(os.fstat(fd))
+        with os.scandir(fd) as children:
+            for child in children:
+                count += 1
+                if count > MAX_DIRECTORY_ENTRIES:
+                    raise CheckpointError("파일 목록이 체크포인트 디렉터리 검사 한도를 넘었습니다.")
+                path = f"{directory}/{child.name}" if directory else child.name
+                entries.add(_entry_key(path))
+                if path in ancestors and child.is_dir(follow_symlinks=False):
+                    child_fd = os.open(child.name, DIR_FLAGS, dir_fd=fd)
+                    try:
+                        if _stat(child_fd, ".git") is None:
+                            scan(child_fd, path)
+                    finally:
+                        os.close(child_fd)
+        if _stamp(os.fstat(fd)) != before:
+            raise CheckpointError("파일 목록을 확인하는 동안 작업 트리가 변경되었습니다.")
+        directories.add(directory)
+
+    scan(root_fd, "")
+    return {"entries": sorted(entries), "directories": sorted(directories)}
+
+
+def _proved_absent(path: str, directories: set[str], entries: set[str]) -> bool:
+    while path:
+        parent = path.rpartition("/")[0]
+        if parent in directories:
+            return _entry_key(path) not in entries
+        path = parent
+    return False
+
+
 def _snapshot(scope: Scope, secrets: tuple[bytes, ...], previous: dict | None = None) -> dict:
     root = scope.root
     git_state, tracked = _git_state(root)
@@ -259,21 +314,32 @@ def _snapshot(scope: Scope, secrets: tuple[bytes, ...], previous: dict | None = 
     root_fd = os.open(root, DIR_FLAGS)
     try:
         info = os.fstat(root_fd)
+        inventory = _directory_inventory(root_fd, paths - ignored) if previous is None else previous.get("inventory", {})
+        directories = set(inventory.get("directories", ()))
+        entries = set(inventory.get("entries", ()))
         for path in sorted(paths):
+            excluded_path = path in ignored or _sensitive(path) or tracked.get(path) == b"160000"
+            uncertain = previous is not None and path not in previous["files"] and not _proved_absent(
+                path, directories, entries,
+            )
             entry = _entry(
                 root_fd, path, secrets,
-                exclude=path in ignored or _sensitive(path) or tracked.get(path) == b"160000",
+                exclude=excluded_path or uncertain,
             )
             if entry is None:
                 continue
             if "data" not in entry:
-                excluded[hashlib.sha256(os.fsencode(path)).hexdigest()] = entry["stamp"]
+                key = hashlib.sha256(os.fsencode(path)).hexdigest()
+                if uncertain and not excluded_path and key not in previous["excluded"]:
+                    raise CheckpointError(ABSENCE_REQUIRED)
+                excluded[key] = entry["stamp"]
                 continue
             size += entry["stamp"][3]
             if size > MAX_SNAPSHOT_BYTES:
                 raise CheckpointError("작업 트리가 체크포인트 저장 한도를 넘었습니다.")
             files[path] = entry
-        return {"root": [info.st_dev, info.st_ino], "git": git_state, "files": files, "excluded": excluded}
+        return {"root": [info.st_dev, info.st_ino], "git": git_state, "files": files,
+                "excluded": excluded, "inventory": inventory}
     finally:
         os.close(root_fd)
 
@@ -293,7 +359,9 @@ def diff(before: dict, after: dict) -> list[FileChange]:
 @contextlib.contextmanager
 def preflight(scope: Scope, changes: list[FileChange], identity: list):
     """Validate all target paths before exposing a writable worktree descriptor."""
-    root_identity, git_state = identity
+    root_identity, git_state = identity[:2]
+    if identity[2:] != ["namespace-v1"] and any(change.before is None for change in changes):
+        raise CheckpointError(ABSENCE_REQUIRED)
     if git_state != _git_state(scope.root)[0] or _ignored(scope.root, [change.path for change in changes]):
         raise CheckpointError("Git 상태 또는 무시 규칙이 바뀌었습니다. 복원할 수 없습니다.")
     root_fd = os.open(scope.root, DIR_FLAGS)
@@ -411,7 +479,7 @@ class MessageCheckpoints:
                 """UPDATE checkpoints SET status=?, reason=?, baseline=NULL, changes=?, git=?
                    WHERE id=? AND status='pending'""",
                 (status, reason, json.dumps([vars(change) for change in changes]),
-                 json.dumps([before["root"], before["git"]]), turn),
+                 json.dumps([before["root"], before["git"], "namespace-v1"]), turn),
             )
 
     def preview(self, scope: Scope, turn: str) -> dict:
