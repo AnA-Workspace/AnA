@@ -101,7 +101,7 @@ async def _investigate(route, key, reader, profile, instruction, upstream, clean
 
 
 async def run(title, prompt, *, route, key, workspace_dir, profile, task_id, control, usage_tracker,
-              native_agents, send, secrets, origin_client_id, upstream, activity):
+              native_agents, send, secrets, origin_client_id, upstream, activity, on_progress=None):
     runtime_id = f"routed:{task_id}"
     private_values = [*(secrets or []), Secret("server", API_KEY_ENV, key)]
     timing = TurnTiming()
@@ -142,6 +142,8 @@ async def run(title, prompt, *, route, key, workspace_dir, profile, task_id, con
             revision = control.revision if control else 1
             instruction = (control.instruction if control else "") or prompt
             card.update(revision=revision, prompt=clean(instruction), tools=[])
+            if on_progress is not None:
+                await on_progress("running", revision=revision, attempt=1)
             if control:
                 control.changed.clear()
             await announce()

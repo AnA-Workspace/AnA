@@ -13,7 +13,7 @@ export function DelegationIsland({ delegation, onOpen }: {
   delegation: Delegation;
   onOpen: (item: DelegationItem) => void;
 }) {
-  const { items, running, queued, done, total, failed, review, cancelled } = delegation;
+  const { items, running, queued, waiting, done, total, failed, review, cancelled, interrupted } = delegation;
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -80,15 +80,17 @@ export function DelegationIsland({ delegation, onOpen }: {
     if (item.openable) { onOpen(item); close(); }
   };
 
-  const status = running > 0 ? "running" : queued > 0 ? "pending" : failed > 0 ? "failed" : review > 0 ? "review" : cancelled > 0 ? "cancelled" : "done";
+  const status = waiting > 0 ? "pending" : running > 0 ? "running" : queued > 0 ? "pending" : failed > 0 ? "failed" : review > 0 ? "review" : cancelled + interrupted > 0 ? "cancelled" : done > 0 ? "done" : "pending";
   const groups: [number, string, string][] = [
+    [waiting, "입력 대기 중인", `입력 대기 ${waiting}`],
     [running, "실행 중인", ""], [queued, "대기 중인", `대기 ${queued}`], [failed, "실패한", `실패 ${failed}`],
-    [review, "병합 대기 중인", `병합 대기 ${review}`], [cancelled, "취소된", `취소 ${cancelled}`],
+    [review, "통합 대기 중인", `통합 대기 ${review}`], [cancelled, "취소된", `취소 ${cancelled}`],
+    [interrupted, "중단된", `중단 ${interrupted}`],
   ];
   const parts = groups.filter(([count, , text]) => count > 0 && text).map(([, , text]) => text);
-  const summary = running > 0 ? String(running) : parts.join(" · ") || `완료 ${done}/${total}`;
+  const summary = waiting > 0 ? `입력 대기 ${waiting}` : running > 0 ? String(running) : parts.join(" · ") || (done > 0 ? `완료 ${done}/${total}` : "상태 확인 중");
   const spoken = groups.filter(([count]) => count > 0).map(([count, noun]) => `${noun} 위임 작업 ${count}개`).join(", ")
-    || `위임 작업 ${total}개 중 ${done}개 완료`;
+    || (done > 0 ? `위임 작업 ${total}개 중 ${done}개 완료` : `위임 작업 ${total}개 상태 확인 중`);
   const pillWidth = running > 0 || parts.length < 2 ? "9rem" : parts.length === 2 ? "13rem" : "17rem";
 
   return (
@@ -109,6 +111,7 @@ export function DelegationIsland({ delegation, onOpen }: {
         onFocus={(event) => { if (!suppressFocus.current && event.target.matches(":focus-visible")) setFocused(true); }}
         onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
       >
+        <span role="status" className="sr-only">{spoken}</span>
         <button
           ref={trigger}
           type="button"
@@ -125,7 +128,7 @@ export function DelegationIsland({ delegation, onOpen }: {
           open ? "visible grid-rows-[1fr] opacity-100" : "invisible pointer-events-none grid-rows-[0fr] opacity-0",
         )}>
           <div className="min-h-0 overflow-hidden">
-            <div className="flex max-h-[calc(max(14rem,min(40rem,100cqh-6rem))-2.75rem)] w-(--island-width) flex-col gap-2 px-3 pb-3">
+            <div className="flex max-h-[calc(max(14rem,min(40rem,100cqh-6rem))-2.75rem-2px)] w-(--island-width) flex-col gap-2 px-3 pb-3">
               <div
                 ref={scroller}
                 onClick={onActivate}

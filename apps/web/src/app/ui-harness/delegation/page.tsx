@@ -38,7 +38,7 @@ const SCENES: Record<string, Scene> = {
       record("pending", "병합 대기", "done"),
       record("error", "오류 종료", "error", { error: "CLI 종료 코드 1" }),
       record("timeout", "시간 초과", "timeout"),
-      record("blocked", "입력 필요", "blocked"),
+      record("blocked", "선행 작업 차단", "blocked"),
       record("cancelled", "취소한 작업", "error", { error: "작업이 취소되었습니다." }),
       record("checked", "검증 실패", "done", { verification: { command: "npm test", ran: true, passed: false, exit_code: 1 } }),
       record("conflict", "병합 충돌", "done", { merge: { status: "conflict" } }),

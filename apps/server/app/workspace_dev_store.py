@@ -50,6 +50,7 @@ async def persist_task(pool, thread_id: str, client_id: str, task: dict) -> None
         "id", "title", "status", "agent", "model", "workspace_id", "branch",
         "error", "merge", "verification", "commit", "base_commit", "worker_base_commit",
         "execution", "preparation",
+        "revision", "progress", "read_only", "needs", "runtime_id",
     ) if key in task}
     async with pool.connection() as conn:
         await conn.execute(
@@ -73,5 +74,35 @@ async def recent_tasks(pool, workspace_id: str) -> list[dict]:
                ORDER BY updated_at DESC LIMIT 100""",
             (workspace_id, workspace_id),
         )).fetchall()
-    return [{**state, "client_id": client_id, "updated_at": updated.isoformat(), "thread_id": thread_id}
-            for client_id, state, updated, thread_id in rows]
+        projects = await (await conn.execute(
+            """SELECT thread_id, state FROM project_orchestration
+               WHERE thread_id = %s OR thread_id IN (
+                   SELECT id FROM workspaces WHERE conversation_of = %s
+               )""", (workspace_id, workspace_id),
+        )).fetchall()
+    records = {}
+    for client_id, state, updated, thread_id in rows:
+        records.setdefault((thread_id, state["id"]), {
+            **state, "client_id": client_id, "updated_at": updated.isoformat(), "thread_id": thread_id,
+        })
+    # Questions, revision controls, recovery and integration update the
+    # coordinator even when no turn is streaming. Overlay that authoritative
+    # state without exposing prompts, questions or worker output here.
+    for thread_id, project in projects:
+        for task in project.get("tasks", {}).values():
+            ident = f"native:routed:{task['id']}"
+            key = (thread_id, ident)
+            if key not in records and task["status"] not in ("queued", "running", "waiting"):
+                continue
+            previous = records.get(key, {})
+            route = task.get("route") or {}
+            records[key] = {
+                **previous,
+                **{field: task[field] for field in (
+                    "title", "status", "workspace_id", "branch", "error", "commit", "preparation",
+                    "execution", "verification", "revision", "progress", "read_only", "needs", "integration_error",
+                ) if field in task},
+                **{field: route[field] for field in ("agent", "model") if route.get(field)},
+                "id": ident, "thread_id": thread_id, "client_id": previous.get("client_id", ""),
+            }
+    return list(records.values())
