@@ -9,6 +9,7 @@ import React, {
   useRef,
   useState,
   type CSSProperties,
+  type DragEvent,
   type Dispatch,
   type RefObject,
   type SetStateAction,
@@ -31,6 +32,7 @@ import {
   PlusSignIcon,
   Tick02Icon
 } from '@hugeicons/core-free-icons';
+import { isWorkspaceRelativePath } from '@/lib/file-drag';
 import './PromptBar.css';
 
 export interface PromptBarSource {
@@ -79,6 +81,7 @@ export interface PromptBarProps {
   busy?: boolean;
   onSend: (text: string, detail: PromptBarSendDetail) => Promise<boolean>;
   onStop?: () => void;
+  pathDropType?: string;
   onAttach?: () => string | string[] | void | Promise<string | string[] | void>;
   onDictate?: () => string | void | Promise<string | void>;
   onCancelDictate?: () => void;
@@ -274,6 +277,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   busy = false,
   onSend,
   onStop,
+  pathDropType,
   onAttach,
   onDictate,
   onCancelDictate,
@@ -312,6 +316,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   const [active, setActive] = useState(0);
   const [listening, setListening] = useState(false);
   const [pressed, setPressed] = useState(false);
+  const [dropping, setDropping] = useState(false);
 
   const model = models.find(m => m.key === (modelKey ?? defaultModel)) ?? models.find(m => m.key === defaultModel) ?? models[0];
   const menuId = useId();
@@ -500,6 +505,16 @@ const PromptBar: React.FC<PromptBarProps> = ({
     };
   }, [illuminated, reduce, sparkEffect, sparkBoost, sparkColor]);
 
+  // A cancelled drag can end without a dragleave here, and in a split pane
+  // the dragend goes to the window holding the explorer.
+  useEffect(() => {
+    if (!dropping) return;
+    const clear = () => setDropping(false);
+    const owners = [window, window.frameElement?.ownerDocument.defaultView];
+    owners.forEach(owner => owner?.addEventListener('dragend', clear));
+    return () => owners.forEach(owner => owner?.removeEventListener('dragend', clear));
+  }, [dropping]);
+
   const setEffort = (i: number) => {
     const next = efforts[i];
     if (next === undefined || next === selectedEffort) return;
@@ -533,6 +548,32 @@ const PromptBar: React.FC<PromptBarProps> = ({
     }
   };
 
+  const attach = (files: string[]) => {
+    setAttachments(a => {
+      const added = [...new Set(files)].filter(file => !a.includes(file));
+      return added.length ? [...a, ...added] : a;
+    });
+  };
+
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!pathDropType || !e.dataTransfer.types.includes(pathDropType)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    setDropping(true);
+  };
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDropping(false);
+    if (!pathDropType || !e.dataTransfer.types.includes(pathDropType)) return;
+    e.preventDefault();
+    const path = e.dataTransfer.getData(pathDropType);
+    if (!isWorkspaceRelativePath(path)) return;
+    attach([path]);
+    focusInput();
+  };
+
   const pick = (row: Row) => {
     if (open === 'model') {
       setModelKey(row.key);
@@ -545,7 +586,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
       setDraft(head);
       Promise.resolve(onAttach?.()).then(files => {
         if (!files) return;
-        setAttachments(a => [...a, ...(Array.isArray(files) ? files : [files])]);
+        attach(Array.isArray(files) ? files : [files]);
       });
     } else if (open === 'at') {
       setDraft(`${head}@${row.name} `);
@@ -760,6 +801,10 @@ const PromptBar: React.FC<PromptBarProps> = ({
       <div
         className="prompt-bar__field"
         role="presentation"
+        data-dropping={dropping ? '' : undefined}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
         onPointerDown={e => {
           if (e.target === e.currentTarget || e.target === inputRef.current) closeMenus();
         }}

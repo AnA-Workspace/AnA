@@ -150,3 +150,10 @@ ANA_E2E_WEB=http://127.0.0.1:3211 python3 apps/web/tests/browser/test_key_reveal
 - 실제 AI의 답변이나 PDF 페이지 렌더링은 이 검사 범위 밖이다. PDF 응답의
   파일 형식 제한, 인라인 헤더와 범위 요청 및 서버 저장 경계는
   `apps/server/tests/test_workspace_files.py`에서 확인한다.
+
+`test_file_path_drop.py` (HTTP·WebSocket 대역)
+
+- 탐색기 파일을 입력창으로 끌면 경로만 추가되고, 초안·인용·중복·제거·공백 경로가
+  기존 파일 경로 삽입과 같게 동작한다. 파일 내용 요청이나 자동 전송은 없다.
+- 끌기를 취소하면 표시가 사라진다. 폴더, 탭, 다른 작업 공간, 외부 파일과
+  작업 공간을 벗어난 경로는 추가되지 않는다.

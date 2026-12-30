@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { AGENTS, AGENT_LABELS, type AgentChoice } from "@/components/ui/agent-toggle";
 import { useWorkspacePaths } from "@/hooks/use-workspace-paths";
 import { COMPOSER_ROUTING_CHANGED, fetchComposerRouting, type ComposerRouting, type ConversationContext } from "@/lib/api";
+import { fileDragType } from "@/lib/file-drag";
 import { readChatDraft, subscribeStagedChatDraft, writeChatDraft } from "@/lib/chat-draft";
 
 const FILE_SOURCES = [{
@@ -58,11 +59,13 @@ function isAgentChoice(agent: string | undefined): agent is AgentChoice {
 }
 
 export function Composer({
-  ref, sessionId, preferredAgent, connectionVersion, onRoutingTier, onSubmit,
+  ref, sessionId, workspaceId, preferredAgent, connectionVersion, onRoutingTier, onSubmit,
   onCancel, streaming, connected, placeholder, context,
 }: {
   ref?: Ref<ComposerHandle>;
   sessionId: string;
+  /** The checkout the explorer shows, which several conversations can share. */
+  workspaceId: string;
   preferredAgent: AgentChoice;
   connectionVersion: number;
   onRoutingTier: (tier: string) => void;
@@ -283,6 +286,7 @@ export function Composer({
           busy={streaming}
           onSend={submit}
           onStop={onCancel}
+          pathDropType={fileDragType(workspaceId)}
           onAttach={pickFile}
           onDictate={RecognitionClass ? dictate : undefined}
           onCancelDictate={() => {
