@@ -59,6 +59,30 @@ class ProjectCoordinator:
         # The latest status request per goal; an older one still checking must yield.
         self.status_requests: dict[str, object] = {}
         self.manager = None
+        self.on_task_change = None
+
+    async def task_changed(self, task_id, phase=None, *, revision=None, attempt=None):
+        """Persist and publish a relay transition, independently of worker output.
+
+        Sequence is per assignment, survives restart, and never uses wall clocks.
+        Late execution updates cannot revive a cancelled/revised assignment.
+        """
+        task = self.state["tasks"][task_id]
+        if revision is not None and revision != task["revision"]:
+            return
+        terminal = {"done": "ready" if (task.get("preparation") or {}).get("status") in ("ready", "empty") else "done",
+                    "integrated": "integrated", "error": "failed", "timeout": "failed", "blocked": "failed",
+                    "cancelled": "cancelled", "interrupted": "interrupted", "superseded": "superseded"}
+        if phase is not None and task["status"] in terminal:
+            return
+        previous = task.get("progress", {})
+        phase = terminal.get(task["status"]) or ("awaiting_input" if task["status"] == "waiting" else phase)
+        phase = phase or previous.get("phase", "queued")
+        task["progress"] = {"phase": phase, "sequence": previous.get("sequence", 0) + 1,
+                            "attempt": attempt if attempt is not None else previous.get("attempt", 1)}
+        await self.save()
+        if self.on_task_change is not None:
+            await self.on_task_change(task)
 
     async def load(self):
         if self.loaded:
@@ -78,6 +102,8 @@ class ProjectCoordinator:
                     for task in self.state["tasks"].values():
                         if task["status"] in ("queued", "running", "waiting"):
                             task["status"] = "interrupted"
+                            previous = task.get("progress", {})
+                            task["progress"] = {**previous, "phase": "interrupted", "sequence": previous.get("sequence", 0) + 1}
                             interrupted.append(task)
             self.current_goal = next((g["id"] for g in reversed(list(self.state["goals"].values()))
                                       if g["status"] == "active"), "")
@@ -206,6 +232,7 @@ class ProjectCoordinator:
             "id": task_id, "goal_id": goal_id, "title": title,
             "prompt": self.clean(prompt), "needs": needs, "priority": priority,
             "revision": 1, "status": "queued",
+            "progress": {"phase": "queued", "sequence": 1, "attempt": 1},
         }
         if workspace_id:
             self.state["tasks"][task_id]["workspace_id"] = workspace_id
@@ -248,7 +275,7 @@ class ProjectCoordinator:
         if result.get("revision", task["revision"]) != task["revision"]:
             task["status"] = "superseded"
         task["output"] = self.clean(result.get("output", ""))[-4000:]
-        await self.save()
+        await self.task_changed(task_id)
         await self.emit_event(task["goal_id"], "worker_result", task)
 
     async def ask(self, agent_id, questions):
@@ -264,7 +291,7 @@ class ProjectCoordinator:
                     "revision": task["revision"], "status": "waiting"}
         self.state["questions"][question_id] = question
         task["status"] = "waiting"
-        await self.save()
+        await self.task_changed(task_id, "awaiting_input")
         try:
             await self.emit_event(task["goal_id"], "worker_question", question)
             answers = await asyncio.wait_for(future, timeout=900)
@@ -278,7 +305,7 @@ class ProjectCoordinator:
                 question["status"] = "cancelled"
             if task["status"] == "waiting":
                 task["status"] = "running"
-            await self.save()
+            await self.task_changed(task_id, "running" if task["status"] == "running" else None)
 
     async def action(self, action, **arguments):
         await self.load()
@@ -346,6 +373,7 @@ class ProjectCoordinator:
                         if future is not None and not future.done():
                             future.cancel()
                 task.update(revision=control.revision, prompt=instruction)
+                await self.task_changed(task_id, "revising", attempt=1)
             elif operation == "cancel":
                 running = self.manager.by_id.get(task_id)
                 if running is not None and not running.done():
@@ -357,6 +385,7 @@ class ProjectCoordinator:
                         future = self.answers.get(question_id)
                         if future is not None and not future.done():
                             future.cancel()
+                await self.task_changed(task_id)
             elif operation == "priority":
                 task["priority"] = arguments.get("priority", 0)
                 await self.manager.prioritize(task_id, task["priority"])

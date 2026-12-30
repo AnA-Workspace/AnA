@@ -18,6 +18,8 @@ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import type { PlanState, SubagentTask } from "@/hooks/useChatSocket";
 
 const STATUS_LABEL: Record<SubagentTask["status"], string> = {
+  queued: "실행 대기", waiting: "입력 대기", integrated: "통합 완료",
+  cancelled: "취소됨", interrupted: "중단됨", superseded: "이전 요구사항",
   blocked: "대기 취소",
   running: "실행 중",
   done: "완료",

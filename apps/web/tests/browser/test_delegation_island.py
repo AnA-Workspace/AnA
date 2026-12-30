@@ -52,7 +52,7 @@ def run(browser, **context):
 MARK = f"{PILL} .status-mark"
 # Mark, caption and aria-label the collapsed pill must show for a lone task.
 OUTCOMES = {
-    "review": ("review", "병합 대기 1", "병합 대기 중인 위임 작업 1개"),
+    "review": ("review", "통합 대기 1", "통합 대기 중인 위임 작업 1개"),
     "only-error": ("failed", "실패 1", "실패한 위임 작업 1개"),
     "only-timeout": ("failed", "실패 1", "실패한 위임 작업 1개"),
     "only-blocked": ("failed", "실패 1", "실패한 위임 작업 1개"),
@@ -79,17 +79,17 @@ def check_outcomes(page):
     page.mouse.move(700, 500)
     check("mixed: failures outrank review in the mark", page.locator(MARK).get_attribute("data-status") == "failed")
     caption = page.locator(f"{MARK} .status-mark__label").inner_text()
-    check("mixed: counts per category", all(word in caption for word in ("실패 5", "병합 대기 2", "취소 1")), caption)
+    check("mixed: counts per category", all(word in caption for word in ("실패 5", "통합 대기 2", "취소 1")), caption)
     page.locator(PILL).hover()
     page.wait_for_selector("[role=radiogroup]", state="visible")
     page.wait_for_timeout(450)
     rows = {row.inner_text().split("\n")[0]: row.inner_text() for row in page.get_by_role("radio").all()}
-    check("per-item: done waiting for merge reads 병합 대기", "병합 대기" in rows["병합 대기"] and "실패" not in rows["병합 대기"], rows["병합 대기"])
-    check("per-item: verification pass stays review", "병합 대기" in rows["검증 통과 후 병합 대기"])
+    check("per-item: done waiting for merge reads 병합 대기", "통합 대기" in rows["병합 대기"] and "실패" not in rows["병합 대기"], rows["병합 대기"])
+    check("per-item: verification pass stays review", "통합 대기" in rows["검증 통과 후 병합 대기"])
     check("per-item: cancelled reads 취소됨", "취소됨" in rows["취소한 작업"], rows["취소한 작업"])
     check("per-item: verification failure reads 검증 실패", "검증 실패" in rows["검증 실패"])
-    check("per-item: conflict reads 병합 실패", "병합 실패" in rows["병합 충돌"])
-    check("per-item: timeout and blocked keep their labels", "시간 초과" in rows["시간 초과"] and "입력 필요" in rows["입력 필요"])
+    check("per-item: conflict reads 병합 실패", "통합 실패" in rows["병합 충돌"])
+    check("per-item: timeout and blocked keep their labels", "시간 초과" in rows["시간 초과"] and "선행 작업 차단" in rows["선행 작업 차단"])
 
 
 SCROLL = """() => {
@@ -215,7 +215,7 @@ with sync_playwright() as p:
     radios = page.get_by_role("radio")
     check("every task, running or not, is reachable", radios.count() == 5 + 1, str(radios.count()))
     texts = " | ".join(radios.all_inner_texts())
-    for label in ("실패", "완료", "병합 대기"):
+    for label in ("실패", "완료", "통합 대기"):
         check(f"status '{label}' is spelled out", label in texts, texts)
     page.keyboard.press("Tab")
     checked_before = page.get_by_role("radio", checked=True).inner_text()
