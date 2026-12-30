@@ -4,6 +4,7 @@ import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore,
 import { Attachment01Icon } from "@hugeicons/core-free-icons";
 import { FileIcon, QuoteIcon, XIcon } from "lucide-react";
 import Link from "next/link";
+import { EditorContextControls, editorContextText, useEditorContext } from "@/components/editor-context";
 import ContextMeter from "@/components/react-bits/ContextMeter";
 import PromptBar, { type PromptBarModel, type PromptBarSendDetail } from "@/components/react-bits/PromptBar";
 import { Command, CommandDialog, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -48,9 +49,9 @@ export type ComposerHandle = {
   quoteReply: (text: string) => void;
 };
 
-function buildPrompt(text: string, quote?: string, paths?: string) {
+function buildPrompt(text: string, quote?: string, paths?: string, editor?: string) {
   const block = quote?.split("\n").map((line) => `> ${line}`).join("\n");
-  return [block, text, paths].filter(Boolean).join("\n\n");
+  return [block, text, paths, editor].filter(Boolean).join("\n\n");
 }
 
 function isAgentChoice(agent: string | undefined): agent is AgentChoice {
@@ -77,6 +78,9 @@ export function Composer({
 }) {
   const [value, setValue] = useState(() => readChatDraft(sessionId));
   const [quote, setQuote] = useState<{ text: string } | null>(null);
+  const editor = useEditorContext(sessionId);
+  const editorPath = editor.preview?.path ? editor.preview.snapshot.path : "";
+  const editorText = editorContextText(editor.preview);
   const draftRef = useRef(value);
   const tierStorageKey = `ana:chat-routing-tier:${sessionId}`;
   // The saved value cannot affect the initial markup: tiers load after hydration.
@@ -215,12 +219,14 @@ export function Composer({
   const submit = async (text: string, { attachments, model, effort }: PromptBarSendDetail) => {
     const agent = isAgentChoice(model?.key) ? model.key : preferredAgent;
     const tier = configured.length ? effort ?? "" : "";
-    const paths = attachments.map((path) => `@${/\s/.test(path) ? JSON.stringify(path) : path}`);
-    const message = buildPrompt(text, quote?.text, paths.join(" "));
+    const paths = [...new Set([...attachments, ...(editorPath ? [editorPath] : [])])]
+      .map((path) => `@${/\s/.test(path) ? JSON.stringify(path) : path}`);
+    const message = buildPrompt(text, quote?.text, paths.join(" "), editorText);
     setSendState("sending");
     try {
       const accepted = await onSubmit(message, agent, tier);
       if (accepted && quote) setQuote((current) => current === quote ? null : current);
+      if (accepted && editorPath) editor.setPreview((current) => current === editor.preview ? null : current);
       setSendState(accepted ? "sent" : "failed");
       return accepted;
     } catch {
@@ -239,7 +245,7 @@ export function Composer({
               { label: "최근 대화", tokens: context.recent_tokens },
               { label: "압축된 대화", tokens: context.summary_tokens },
               { label: "작성 중인 메시지", tokens: Math.ceil(new TextEncoder().encode(
-                buildPrompt(value.trim(), quote?.text),
+                buildPrompt(value.trim(), quote?.text, editorPath, editorText),
               ).length / 3) },
               ...(activeRequestTokens > 0 ? [{ label: "처리 중인 메시지", tokens: activeRequestTokens }] : []),
             ]}
@@ -265,6 +271,7 @@ export function Composer({
             </Button>
           </figure>
         )}
+        <EditorContextControls state={editor} />
         <PromptBar
           className="prompt-bar--ana z-20"
           draft={value}
@@ -281,7 +288,7 @@ export function Composer({
           onEffortChange={rememberTier}
           describeRoute={describeRoute}
           connected={connected}
-          hasQuote={quote !== null}
+          hasContext={quote !== null || !!editorPath}
           busy={streaming}
           onSend={submit}
           onStop={onCancel}
