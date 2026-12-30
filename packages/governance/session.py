@@ -138,6 +138,16 @@ class GateSession:
     role: str = "worker"
 
 
+@dataclass
+class WorkerGate:
+    token: str
+    session: GateSession
+    agent_id: str
+    workspace: str
+    scope: Scope
+    subdelegation: Any = None
+
+
 class GateRegistry:
     """Tokens → open connections. One instance lives on app.state."""
 
@@ -148,6 +158,8 @@ class GateRegistry:
         notifier: Optional[RemoteNotifier] = None,
     ):
         self._sessions: dict[str, GateSession] = {}
+        self.workers: dict[str, WorkerGate] = {}
+        self.child_runs: set[asyncio.Task] = set()
         # request_id -> the session waiting on it. The browser answers through
         # its own connection and never needs this; a Discord interaction only
         # carries what was packed into the button, so this is how an answer
@@ -172,10 +184,28 @@ class GateRegistry:
         self._sessions[token] = session
         return session
 
+    def register_worker(self, session, agent_id, workspace, scope) -> WorkerGate:
+        worker = WorkerGate(secrets.token_urlsafe(32), session, agent_id, workspace, scope)
+        self.workers[worker.token] = worker
+        return worker
+
+    def revoke_worker(self, token: str) -> None:
+        worker = self.workers.pop(token, None)
+        if worker and worker.subdelegation:
+            worker.subdelegation.revoke()
+
     def unregister(self, token: str) -> None:
         session = self._sessions.pop(token, None)
         if session is None:
+            # A per-worker token is not a conversation: closing one revokes
+            # that worker (and its subdelegation grant) rather than doing
+            # nothing at all.
+            if token in self.workers:
+                self.revoke_worker(token)
             return
+        for worker in tuple(self.workers.values()):
+            if worker.session is session:
+                self.revoke_worker(worker.token)
         # Anything still waiting on this connection can never be answered now;
         # failing those futures makes the gate deny rather than hang until the
         # hook's own timeout.
@@ -191,6 +221,17 @@ class GateRegistry:
             ))
 
     def get(self, token: str) -> Optional[GateSession]:
+        """The session a token belongs to.
+
+        A routed worker adapter holds its own per-worker token (see
+        register_worker) so a gate call can be tied back to that one worker and
+        to its subdelegation grant, but the conversation it answers to is the
+        one that started it: every hook, approval and question from that
+        process resolves exactly as it did while all workers shared the
+        conversation token."""
+        worker = self.workers.get(token)
+        if worker is not None:
+            return worker.session
         return self._sessions.get(token)
 
     async def _notify(self, what: str, *args) -> None:

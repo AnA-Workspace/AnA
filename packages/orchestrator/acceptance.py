@@ -70,19 +70,19 @@ def definition(item):
 
 def task_revisions(state, goal):
     return {task["id"]: task["revision"] for task in state["tasks"].values()
-            if task["goal_id"] == goal["id"]}
+            if task["goal_id"] == goal["id"] and not task.get("parent_task_id")}
 
 
 def task_snapshot(state, goal):
     """What a goal check ran against. Lists, so it compares equal after a reload."""
     return {task["id"]: [task["revision"], task["status"], task.get("commit", "")]
-            for task in state["tasks"].values() if task["goal_id"] == goal["id"]}
+            for task in state["tasks"].values() if task["goal_id"] == goal["id"] and not task.get("parent_task_id")}
 
 
 def blockers(state, goal):
     """What stops any goal from finishing, with or without acceptance items."""
     found = []
-    if any(task["goal_id"] == goal["id"] and task["status"] not in ("integrated", "cancelled", "superseded")
+    if any(task["goal_id"] == goal["id"] and not task.get("parent_task_id") and task["status"] not in ("integrated", "cancelled", "superseded")
            for task in state["tasks"].values()):
         found.append(_unmet("", "goal_tasks_open", "미통합 또는 진행 중인 작업이 있습니다."))
     if any(question["goal_id"] == goal["id"] and question["status"] == "waiting"

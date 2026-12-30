@@ -147,6 +147,7 @@ from packages.governance.secrets import load_secrets
 from packages.governance.subagent_scope import Scope, with_instructions
 from packages.mcp.wiring import (
     claude_mcp,
+    mcp_enabled,
     codex_mcp,
     cursor_mcp,
     kimi_mcp,
@@ -175,8 +176,10 @@ from packages.orchestrator.workspaces import WorkspacePathError, ensure_workspac
 from packages.observability.metrics import active_sessions
 from packages.orchestrator.handoff import AGENTS
 from packages.orchestrator.profiles import parse_profile, validate_read_only
+from packages.orchestrator.cooldown import usable
 from packages.orchestrator.routing import AUTO, load_routing_table
 from apps.server.app.delegation import DelegationManager, read_only_route, run_routed_task
+from apps.server.app.subdelegation import Subdelegation
 from apps.server.app.workspace_dev_store import persist_task
 from packages.orchestrator.settings import (
     apply_workspace_prompt,
@@ -1444,7 +1447,7 @@ async def _build_runner(
         effort: Optional[str] = None,
         scope: Optional[Scope] = None,
         worker_workspace: Optional[str] = None,
-        *, agent_id: str = "",
+        *, agent_id: str = "", bind_gate=None,
     ):
         """A fresh adapter per sub-agent task. The pre-built trio each hold one
         subprocess handle, so several concurrent workers sharing one object
@@ -1452,73 +1455,111 @@ async def _build_runner(
         # role="worker": sub-agents are the ones allowed to touch files and run
         # commands, and the gate reads that from their environment.
         worker_env = {**secret_env, **({"ANA_GATE_AGENT_ID": agent_id} if agent_id else {})}
-        if agent == "codex":
-            built = build_codex_adapter(
-                gate_session.token,
-                extra_env=worker_env,
-                workspace_dir=worker_workspace or workspace_dir,
-                model=model,
-                effort=effort,
-                role="worker",
-                scope=scope,
-            )
-        elif agent == "kimi":
-            built = build_kimi_adapter(
-                gate_session.token,
-                extra_env=worker_env,
-                workspace_dir=worker_workspace or workspace_dir,
-                model=model,
-                effort=effort,
-                role="worker",
-                scope=scope,
-            )
-        elif agent == "cursor":
-            built = build_cursor_adapter(
-                gate_session.token,
-                extra_env=worker_env,
-                workspace_dir=worker_workspace or workspace_dir,
-                model=model,
-                effort=effort,
-                role="worker",
-                scope=scope,
-            )
-        elif agent == "opencode":
-            built = build_opencode_adapter(
-                gate_session.token,
-                extra_env=worker_env,
-                workspace_dir=worker_workspace or workspace_dir,
-                model=model,
-                effort=effort,
-                role="worker",
-                scope=scope,
-            )
-        elif agent == "tapie":
-            built = build_ai_route_adapter(
-                gate_session.token,
-                extra_env=worker_env,
-                workspace_dir=worker_workspace or workspace_dir,
-                model=model,
-                effort=effort,
-                role="worker",
-                scope=scope,
-            )
-        else:
-            built = build_adapter(
-                gate_session.token,
-                extra_env=worker_env,
-                workspace_dir=worker_workspace or workspace_dir,
-                model=model,
-                effort=effort,
-                role="worker",
-                scope=scope,
+        worker_env["ANA_SUBDELEGATION"] = "off"
+        worker_gate = gate_registry.register_worker(
+            gate_session, agent_id, worker_workspace or workspace_dir, scope or Scope(),
+        )
+        try:
+            if bind_gate:
+                bind_gate(worker_gate)
+            if worker_gate.subdelegation:
+                worker_env["ANA_SUBDELEGATION"] = "on"
+            if agent == "codex":
+                built = build_codex_adapter(
+                    worker_gate.token,
+                    extra_env=worker_env,
+                    workspace_dir=worker_workspace or workspace_dir,
+                    model=model,
+                    effort=effort,
+                    role="worker",
+                    scope=scope,
+                )
+            elif agent == "kimi":
+                built = build_kimi_adapter(
+                    worker_gate.token,
+                    extra_env=worker_env,
+                    workspace_dir=worker_workspace or workspace_dir,
+                    model=model,
+                    effort=effort,
+                    role="worker",
+                    scope=scope,
+                )
+            elif agent == "cursor":
+                built = build_cursor_adapter(
+                    worker_gate.token,
+                    extra_env=worker_env,
+                    workspace_dir=worker_workspace or workspace_dir,
+                    model=model,
+                    effort=effort,
+                    role="worker",
+                    scope=scope,
+                )
+            elif agent == "opencode":
+                built = build_opencode_adapter(
+                    worker_gate.token,
+                    extra_env=worker_env,
+                    workspace_dir=worker_workspace or workspace_dir,
+                    model=model,
+                    effort=effort,
+                    role="worker",
+                    scope=scope,
+                )
+            elif agent == "tapie":
+                built = build_ai_route_adapter(
+                    worker_gate.token,
+                    extra_env=worker_env,
+                    workspace_dir=worker_workspace or workspace_dir,
+                    model=model,
+                    effort=effort,
+                    role="worker",
+                    scope=scope,
+                )
+            else:
+                built = build_adapter(
+                    worker_gate.token,
+                    extra_env=worker_env,
+                    workspace_dir=worker_workspace or workspace_dir,
+                    model=model,
+                    effort=effort,
+                    role="worker",
+                    scope=scope,
+                )
+        except BaseException:
+            gate_registry.revoke_worker(worker_gate.token)
+            raise
+
+        async def close_worker_gate():
+            gate_registry.revoke_worker(worker_gate.token)
+            if worker_gate.subdelegation:
+                await worker_gate.subdelegation.close()
+
+        built.close_worker_gate = close_worker_gate
+        terminate = built.terminate
+
+        async def terminate_worker():
+            # The runner may terminate adapters directly, outside _run_worker.
+            try:
+                await close_worker_gate()
+            finally:
+                await terminate()
+
+        built.terminate = terminate_worker
+        if worker_gate.subdelegation and hasattr(built, "system_prompt"):
+            built.system_prompt = (built.system_prompt or "") + (
+                "\n[SUBDELEGATION GRANT] The lead enabled subdelegate for this run. "
+                "You may request at most two branchless read-only specialist children, "
+                "one at a time, using only subdelegate. Poll each task_id to completion "
+                "before you finish. Repeating identical input polls the same child. "
+                "Children read pinned committed history only; include your commit ID. "
+                "No native Agent/Task tools, child branches, shell or further delegation."
             )
         apply_workspace_prompt(built, gate_session.workspace_prompt)
         _drop_finished_workers(adapters)
         adapters[f"worker/{agent}/{uuid.uuid4().hex[:8]}"] = built
         return built
 
-    def worker_for_task(agent_id, *arguments):
-        return worker_factory(*arguments, agent_id=agent_id)
+    def worker_for_task(agent_id, *arguments, bind_gate=None):
+        return worker_factory(*arguments, agent_id=agent_id, bind_gate=bind_gate)
 
     worker_factory.for_task = worker_for_task
 
@@ -1558,6 +1599,10 @@ async def _build_runner(
         clean=lambda text: mask_secrets(text, registered_secrets), workspace_dir=workspace_dir,
     )
     coordinator.manager = delegations
+    coordinator.subdelegation = Subdelegation(
+        coordinator, gate_registry, app.state.usage_tracker,
+        getattr(app.state, "_read_only_api_key", None), registered_secrets,
+    )
     if role == "lead":
         gate_session.project = coordinator
 
@@ -1661,11 +1706,17 @@ async def _build_runner(
                               name: str = "", branch_name: str = "", tier: str = "",
                               verify: str = "", goal_id: str = "",
                               needs: list[str] | None = None, priority: int = 0,
-                              workspace_id: str = "", profile: str = "", read_only: bool = False) -> dict:
+                              workspace_id: str = "", profile: str = "", read_only: bool = False,
+                              allow_subdelegation: bool = False) -> dict:
         try:
             profile = parse_profile(profile)
             validate_read_only(read_only, profile, branch=branch_name, workspace_id=workspace_id,
                                verify=verify, task_id=task_id)
+            if allow_subdelegation and (
+                read_only or task_id or role != "lead" or container_prefix or container_spec or container_error
+                or not gate_enabled() or not mcp_enabled()
+            ):
+                raise ValueError("하위 조사 허용은 서버 로컬 Git 쓰기 작업과 활성 MCP 게이트에만 적용됩니다.")
             if read_only:
                 if role != "lead" or container_prefix or container_spec or container_error:
                     raise ValueError("읽기 전용 작업은 리드의 서버 로컬 Git 작업 공간에서만 실행할 수 있습니다.")
@@ -1693,6 +1744,7 @@ async def _build_runner(
             "goal_id": goal_id, "workspace_id": workspace_id, "needs": needs or [],
             **({"profile": profile} if profile else {}),
             **({"read_only": True} if read_only else {}),
+            **({"allow_subdelegation": True} if allow_subdelegation else {}),
         }, sort_keys=True)
         key = (gate_session.turn_generation, title, request_prompt, name, branch_name, tier, verify)
         existing = delegations.by_request.get(key)
@@ -1743,9 +1795,22 @@ async def _build_runner(
 
         try:
             target_tier, tier_source = assigned_tier()
+            if allow_subdelegation:
+                credential = coordinator.subdelegation.credential
+                if not credential or not credential.get_secret_value() or target_tier not in load_routing_table().tiers:
+                    raise ValueError("읽기 전용 API 키와 설정된 상위 워커 단계가 필요합니다.")
+                _, candidates = load_routing_table().delegation_routes(
+                    parent_tier=parent_tier, override=target_tier,
+                    profile=worker_profile, usage=app.state.usage_tracker.snapshot(),
+                )
+                available = usable(candidates)
+                if not available or available[0].agent not in {"claude", "codex"}:
+                    raise ValueError("하위 조사는 게이트가 지원되는 Claude/Codex 쓰기 워커만 허용합니다.")
+                coordinator.subdelegation.route(target_tier, "", target_tier)
             await coordinator.add_task(new_task_id, title, prompt, goal_id, needs or [], priority,
                                        workspace_id=workspace_id, verify=verify, profile=worker_profile,
-                                       tier=target_tier, tier_source=tier_source, read_only=read_only)
+                                       tier=target_tier, tier_source=tier_source, read_only=read_only,
+                                       allow_subdelegation=allow_subdelegation)
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
         for need in needs or []:
@@ -1807,6 +1872,9 @@ async def _build_runner(
                 record.update(identity, route={key: card.get(key) for key in ("agent", "model", "tier")})
                 await coordinator.save()
 
+            def bind_worker_gate(worker, route, checkout):
+                coordinator.subdelegation.bind(worker, record, route, checkout, origin_client_id)
+
             result = await run_routed_task(
                 title, prompt, worker_factory=worker_factory,
                 workspace_dir=workspace_dir, usage_tracker=app.state.usage_tracker,
@@ -1830,6 +1898,7 @@ async def _build_runner(
                 project_context=coordinator.context, upstream=tuple(upstream),
                 checkout_started=checkout_started, prior_base_commit=prior_base_commit,
                 is_resume=existing_branch is not None,
+                **({"bind_worker_gate": bind_worker_gate} if allow_subdelegation else {}),
                 on_progress=lambda phase, **details: coordinator.task_changed(new_task_id, phase, **details),
             )
             if read_only and result["status"] == "done":

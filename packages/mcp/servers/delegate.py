@@ -39,6 +39,13 @@ TOOL = {
                 "description": "Use an exact configured name from the lead instructions. Honor the user's choice; otherwise choose by task complexity or omit for the default. With a profile, omit it to use the profile's tier; an explicit tier wins.",
             },
             "task_id": {"type": "string", "description": "ID returned while running; resumes waiting for that same task"},
+            "allow_subdelegation": {"type": "boolean", "description": (
+                "Give this task's worker one level of branchless read-only research "
+                "children: it may call the subdelegate tool while its own run is open, "
+                "bounded and at or below its own tier, with no branch, shell or extra "
+                "permission. Requires a server-local Git branch task, the gate and MCP "
+                "enabled, and the read-only API key. Off unless set to true."
+            )},
         },
         "required": [],
     },
@@ -148,12 +155,20 @@ def _call(arguments: dict) -> dict:
     read_only = arguments.get("read_only", False)
     workspace_id = str(arguments.get("workspace_id") or "").strip()
     verify = str(arguments.get("verify") or "").strip()
+    allow_subdelegation = arguments.get("allow_subdelegation", False)
+    if type(allow_subdelegation) is not bool:
+        return {"content": [{"type": "text", "text": "nothing was started. allow_subdelegation must be boolean."}], "isError": True}
     try:
         profile = parse_profile(arguments.get("profile"))
         validate_read_only(read_only, profile, branch=branch, workspace_id=workspace_id,
                            verify=verify, task_id=task_id)
     except ValueError as exc:
         return {"content": [{"type": "text", "text": f"nothing was started. {exc}"}], "isError": True}
+    if allow_subdelegation and (read_only or task_id):
+        return {"content": [{"type": "text", "text": (
+            "nothing was started. allow_subdelegation applies to a new branch task: "
+            "drop it from a read_only request or a task_id poll."
+        )}], "isError": True}
     if not task_id and (not title or not prompt):
         return {"content": [{"type": "text", "text": "title and prompt, or task_id, are required"}], "isError": True}
     if not read_only and not task_id and not workspace_id:
@@ -171,6 +186,7 @@ def _call(arguments: dict) -> dict:
                          **({"tier": tier} if tier else {}),
                          **({"profile": profile} if profile else {}),
                          **({"read_only": True} if read_only else {}),
+                         **({"allow_subdelegation": True} if allow_subdelegation else {}),
                          **{key: arguments[key] for key in ("goal_id", "needs", "priority", "workspace_id") if key in arguments}}).encode("utf-8"),
         headers={
             "content-type": "application/json",

@@ -146,9 +146,10 @@ def _pathspecs(path: str) -> list[str]:
 
 
 class Reader:
-    def __init__(self, root: str, commit: str):
+    def __init__(self, root: str, commit: str, *, ancestry_only: bool = False):
         self.root = root
         self.commit = commit
+        self.ancestry_only = ancestry_only
 
     @classmethod
     async def at_head(cls, root: str):
@@ -159,7 +160,17 @@ class Reader:
 
     async def _revision(self, arguments: dict, name: str = "revision") -> str:
         value = arguments.get(name)
-        return self.commit if value in (None, "", "HEAD") else await resolve(self.root, value)
+        if value in (None, "", "HEAD", self.commit):
+            return self.commit
+        if not self.ancestry_only:
+            return await resolve(self.root, value)
+        if not isinstance(value, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", value):
+            raise ReaderError("Use the pinned commit or the full id of one of its ancestors.")
+        try:
+            await _git(self.root, "merge-base", "--is-ancestor", value, self.commit)
+        except subprocess.CalledProcessError:
+            raise ReaderError("This commit is outside the pinned workspace history.") from None
+        return value
 
     async def list_files(self, arguments: dict) -> str:
         path = _path(arguments)

@@ -199,6 +199,7 @@ async def run_routed_task(
     read_only: bool = False,
     read_only_credential: SecretStr | None = None,
     on_progress: Optional[Callable[..., Awaitable[None]]] = None,
+    bind_worker_gate: Optional[Callable] = None,
 ) -> dict:
     async def progress(phase, **details):
         if on_progress is not None:
@@ -423,7 +424,7 @@ async def run_routed_task(
             result = await run_checked(
                 routes, task, prompt, branch.path,
                 worker_factory=worker_factory, usage_tracker=usage_tracker,
-                announce=announce, secrets=secrets, activity=activity,
+                bind_worker_gate=bind_worker_gate, announce=announce, secrets=secrets, activity=activity,
                 agent_id=agent_id, cooldowns=cooldowns, checkout=checkout,
             )
             if result["status"] == "done":
@@ -537,6 +538,7 @@ async def run_routed_task(
 async def _run_ladder(
     routes, task: dict, prompt: str, cwd: str, *, worker_factory, usage_tracker,
     announce, secrets, activity, agent_id: str, cooldowns, resume=None, checkout=None,
+    bind_worker_gate=None,
 ) -> dict:
     """Runs one delegated task down the worker ladder, in `cwd`.
 
@@ -557,10 +559,15 @@ async def _run_ladder(
             return {"status": "error", "error": detail,
                     "preparation": {"status": "failed", "stage": "startup", "detail": detail}}
         run = None
+        adapter = None
         try:
             for_task = getattr(worker_factory, "for_task", None)
             arguments = (route.agent, route.model, route.effort, Scope(), cwd)
-            adapter = for_task(agent_id, *arguments) if for_task is not None else worker_factory(*arguments)
+            if for_task is not None and bind_worker_gate is not None:
+                adapter = for_task(agent_id, *arguments,
+                                   bind_gate=lambda worker: bind_worker_gate(worker, route, checkout))
+            else:
+                adapter = for_task(agent_id, *arguments) if for_task is not None else worker_factory(*arguments)
             attribute(adapter, agent_id)
             if activity is not None:
                 activity.start(agent_id)
@@ -632,8 +639,15 @@ async def _run_ladder(
         except Exception as exc:  # A worker failure can still move to the next rung.
             error, output, failed = str(exc), _text_so_far(task), True
         finally:
-            if activity is not None:
-                activity.forget(agent_id)
+            try:
+                close_gate = getattr(adapter, "close_worker_gate", None)
+                if close_gate is not None:
+                    await close_gate()
+            finally:
+                # A cancelled parent must still clear its idle clock, or the
+                # next rung on the same agent id starts already timed out.
+                if activity is not None:
+                    activity.forget(agent_id)
         error = mask_secrets(error, secrets or [])
         output = mask_secrets(output, secrets or [])
         if run is not None and run.session_id:

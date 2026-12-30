@@ -11,7 +11,7 @@ import os
 import time
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from apps.server.app.workspace_merge import merge_workspace
@@ -51,6 +51,7 @@ from packages.orchestrator.schedules import (
     list_schedules,
 )
 from packages.mcp.scope import scope_denial, server_for_tool
+from packages.mcp.servers.subdelegate import SERVER_NAME as SUBDELEGATION_SERVER
 from packages.governance.secrets import (
     GLOBAL_SCOPE,
     delete_secret,
@@ -160,6 +161,9 @@ class DelegateRequest(BaseModel):
     tier: str = ""
     profile: str = ""
     read_only: StrictBool = False
+    # The lead's own opt-in: this task's worker may request branchless
+    # read-only research children (one level, see apps/server/app/subdelegation.py).
+    allow_subdelegation: StrictBool = False
 
 
 @router.post("/gate/delegate")
@@ -168,9 +172,15 @@ async def gate_delegate(
     body: DelegateRequest,
     x_ana_gate_token: str = Header(default=""),
 ) -> dict:
-    session = request.app.state.gate_registry.get(x_ana_gate_token)
+    registry = request.app.state.gate_registry
+    session = registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
+    if registry.workers.get(x_ana_gate_token) is not None:
+        # A per-worker token reaches this endpoint too. Delegating — and
+        # above all granting itself subdelegation — is the lead's decision,
+        # so a worker asking here is refused whatever its conversation may do.
+        raise HTTPException(status_code=403, detail="하위 워커는 위임을 직접 사용할 수 없습니다.")
     if session.delegate_worker is None:
         raise HTTPException(status_code=409, detail="no worker runner for this session")
     if not body.task_id and (not body.title.strip() or not body.prompt.strip()):
@@ -182,13 +192,15 @@ async def gate_delegate(
         return {"status": "error", "error": str(exc)}
     if body.read_only and session.role != LEAD:
         raise HTTPException(status_code=403, detail="읽기 전용 작업은 리드만 위임할 수 있습니다.")
-    if body.goal_id or body.needs or body.priority or body.workspace_id or profile or body.read_only:
+    if (body.goal_id or body.needs or body.priority or body.workspace_id or profile
+            or body.read_only or body.allow_subdelegation):
         return await session.delegate_worker(
             body.title.strip()[:120], body.prompt.strip(), body.task_id.strip(),
             body.name.strip(), body.branch.strip(), tier, verify=body.verify.strip(),
             goal_id=body.goal_id, needs=body.needs, priority=body.priority,
             workspace_id=body.workspace_id, **({"profile": profile} if profile else {}),
             **({"read_only": True} if body.read_only else {}),
+            **({"allow_subdelegation": True} if body.allow_subdelegation else {}),
         )
     if body.verify.strip():
         return await session.delegate_worker(
@@ -229,7 +241,12 @@ class ProjectAction(BaseModel):
 @router.post("/gate/project")
 async def gate_project(request: Request, body: ProjectAction,
                        x_ana_gate_token: str = Header(default="")) -> dict:
-    session = request.app.state.gate_registry.get(x_ana_gate_token)
+    registry = request.app.state.gate_registry
+    if registry.workers.get(x_ana_gate_token) is not None:
+        # Workers report and ask through their own endpoints; the project's
+        # goals, revisions and cancellation belong to the lead's token.
+        raise HTTPException(status_code=403, detail="하위 워커는 프로젝트 제어를 직접 사용할 수 없습니다.")
+    session = registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
     if session.project is None:
@@ -238,6 +255,63 @@ async def gate_project(request: Request, body: ProjectAction,
         return await session.project.action(**body.model_dump())
     except GoalIncomplete as exc:
         return {"status": "error", "error": str(exc), "unmet": exc.unmet}
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def subdelegation_grant(registry, token: str):
+    """The live subdelegation grant this token holds, or None.
+
+    A grant is not a token property but a task property: the lead's opt-in
+    creates it, a revision, a cancellation or the worker's own teardown ends
+    it (apps/server/app/subdelegation.py). Every entry point therefore asks
+    here rather than for "does a grant exist", so a revoked one is refused the
+    same way a never-granted one is."""
+    worker = registry.workers.get(token)
+    grant = worker.subdelegation if worker is not None else None
+    if grant is None or not grant.valid():
+        return None
+    return grant
+
+
+class SubdelegateRequest(BaseModel):
+    """What a worker's `subdelegate` tool may ask for.
+
+    Deliberately narrow: identity, workspace, goal, parent task and revision
+    are bound server-side when the grant is created (apps/server/app/
+    subdelegation.py), so none of them can be supplied — or forged — here."""
+
+    model_config = {"extra": "forbid"}
+
+    task_id: str = Field(default="", max_length=64)
+    title: str = Field(default="", max_length=120)
+    prompt: str = Field(default="", max_length=20_000)
+    profile: str = Field(default="", max_length=64)
+    tier: str = Field(default="", max_length=64)
+
+
+@router.post("/gate/subdelegate")
+async def gate_subdelegate(
+    request: Request,
+    body: SubdelegateRequest,
+    x_ana_gate_token: str = Header(default=""),
+) -> dict:
+    """One worker requesting or polling its own branchless research children.
+
+    The token names one worker gate, never the conversation: another worker,
+    a native sub-agent or the lead itself has no grant here and is refused
+    before anything is read or started."""
+    grant = subdelegation_grant(request.app.state.gate_registry, x_ana_gate_token)
+    if grant is None:
+        raise HTTPException(status_code=403, detail="이 워커에게 하위 조사 권한이 없습니다.")
+    try:
+        return grant.request(
+            task_id=body.task_id.strip(),
+            title=body.title.strip(),
+            prompt=body.prompt.strip(),
+            profile=body.profile.strip(),
+            tier=body.tier.strip(),
+        )
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
 
@@ -251,6 +325,8 @@ async def gate_subagent_event(
     session = request.app.state.gate_registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
+    if x_ana_gate_token in request.app.state.gate_registry.workers:
+        raise HTTPException(status_code=403, detail="워커는 네이티브 하위 작업을 등록할 수 없습니다.")
     if body.event not in ("SubagentStart", "SubagentStop"):
         raise HTTPException(status_code=400, detail="unknown subagent event")
     title = ""
@@ -339,6 +415,9 @@ async def gate_ask(
     session = registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
+    worker = registry.workers.get(x_ana_gate_token)
+    if worker is not None:
+        body.role, body.agent_id = "worker", worker.agent_id
     questions = [q for q in body.questions if q.question.strip()]
     if not questions:
         raise HTTPException(status_code=422, detail="at least one question is required")
@@ -422,6 +501,8 @@ async def gate_create_schedule(
     session = request.app.state.gate_registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
+    if x_ana_gate_token in request.app.state.gate_registry.workers:
+        raise HTTPException(status_code=403, detail="워커는 자동화 제어를 사용할 수 없습니다.")
     try:
         created = await create_schedule(
             request.app.state.pool,
@@ -449,6 +530,8 @@ async def gate_list_schedules(
     session = request.app.state.gate_registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
+    if x_ana_gate_token in request.app.state.gate_registry.workers:
+        raise HTTPException(status_code=403, detail="워커는 자동화 제어를 사용할 수 없습니다.")
     rows = await list_schedules(request.app.state.pool, workspace_id=session.thread_id)
     return {
         "schedules": [
@@ -475,6 +558,8 @@ async def gate_delete_schedule(
     session = request.app.state.gate_registry.get(x_ana_gate_token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
+    if x_ana_gate_token in request.app.state.gate_registry.workers:
+        raise HTTPException(status_code=403, detail="워커는 자동화 제어를 사용할 수 없습니다.")
     existing = await get_schedule(request.app.state.pool, schedule_id)
     # 404 rather than 403 for someone else's: the agent has no business
     # learning that an id it cannot touch exists.
@@ -514,7 +599,8 @@ async def _branch_context(request: Request, token: str, *, mutating: bool = Fals
     session = request.app.state.gate_registry.get(token)
     if session is None:
         raise HTTPException(status_code=403, detail="unknown gate token")
-    if session.role != LEAD or "branch" not in load_registry().names_for(LEAD):
+    if (token in request.app.state.gate_registry.workers
+            or session.role != LEAD or "branch" not in load_registry().names_for(LEAD)):
         raise HTTPException(status_code=403, detail="branch tools require an authorized lead session")
     if mutating and session.lead_scope is not None and not session.lead_scope.unrestricted:
         # A branch operation can modify the whole checkout; an ID does not
@@ -677,6 +763,11 @@ async def gate_tool_call(
         # any conversation, and the caller is not part of this system.
         raise HTTPException(status_code=403, detail="unknown gate token")
 
+    worker = registry.workers.get(x_ana_gate_token)
+    if worker is not None:
+        body.role = "worker"
+        body.agent_id = worker.agent_id
+
     pool = request.app.state.pool
     call_agent = (
         session.native_agents.get(body.agent_id, {}).get("agent")
@@ -797,8 +888,10 @@ async def gate_tool_call(
     # when the command itself matched nothing in the rule set: the CLIs run
     # with their own sandboxes off inside the container, so this is where
     # "outside your workspace" is decided.
-    task_workspace = (session.native_agents.get(body.agent_id, {}).get("workspace_path")
-                      if body.agent_id else None) or session.workspace
+    task_workspace = worker.workspace if worker else (
+        (session.native_agents.get(body.agent_id, {}).get("workspace_path")
+         if body.agent_id else None) or session.workspace
+    )
     escaping: list[str] = []
     if task_workspace:
         escaping = escaping_paths(
@@ -816,7 +909,7 @@ async def gate_tool_call(
 
     if (
         body.tool_name.lower() in NATIVE_DELEGATION_TOOLS
-        and not native_subagents_allowed()
+        and (worker is not None or not native_subagents_allowed())
     ):
         # The explicit off switch applies to every role.
         await _audit(DENY, "delegation", "native sub-agent tooling is disabled")
@@ -824,14 +917,16 @@ async def gate_tool_call(
             decision=DENY,
             # English, like every other text ANA writes for an agent to read:
             # the words the *user* sees are the card's Korean description.
-            reason="This CLI's own sub-agent tooling is disabled by ANA_NATIVE_SUBAGENTS=off.",
+            reason="Native sub-agent tooling is disabled for this run; use an explicitly granted subdelegate tool.",
             rule_id="native-subagents-disabled",
             category="delegation",
         )
 
     # Ordinary lead turns have full workspace scope. An explicit plan may
     # narrow that scope; workers still use the scope passed by their lead.
-    if body.role == "lead" and not body.agent_id:
+    if worker is not None:
+        scope = worker.scope
+    elif body.role == "lead" and not body.agent_id:
         scope = session.lead_scope or Scope()
     else:
         scope = Scope.from_payload(body.scope_mode, body.scope_paths)
@@ -894,6 +989,21 @@ async def gate_tool_call(
             rule_id="secret-egress",
             category="credential-exfiltration",
         )
+
+    # Subdelegation exists only for a worker the lead opted in, and only while
+    # that grant is alive: the tool itself is configured for workers, so this
+    # is where "default off" is enforced for a resumed session, a stale MCP
+    # config or a worker whose task has already been revised or cancelled.
+    if server_for_tool(body.tool_name, mcp_registry.names()) == SUBDELEGATION_SERVER:
+        if subdelegation_grant(registry, x_ana_gate_token) is None:
+            reason = "this worker has no live subdelegation grant"
+            await _audit(DENY, "delegation", reason)
+            return GateDecision(
+                decision=DENY,
+                reason="Subdelegation is off for this task; only the lead's run_task(allow_subdelegation=true) enables it.",
+                rule_id="subdelegation-disabled",
+                category="delegation",
+            )
 
     if verdict.action == DENY:
         await _audit(DENY, "rule", verdict.reason)

@@ -23,6 +23,7 @@ from packages.mcp.registry import (
     load_registry,
     secrets_for,
 )
+from packages.mcp.servers.subdelegate import SERVER_NAME as SUBDELEGATION_SERVER
 
 
 def state_dir_default() -> str:
@@ -82,6 +83,20 @@ def resolve_for_role(
         secrets=secrets_for(registry.secret_names(), env),
         check_command=check_command,
     )
+    # Subdelegation is opt-in per task: the lead's run_task(allow_subdelegation)
+    # is what puts ANA_SUBDELEGATION=on into that one worker's environment, and
+    # without it the tool is never configured at all. The gate refuses the call
+    # as well (apps/server/app/gate.py), so a config that leaked through a
+    # resumed session still cannot start anything.
+    if (env or {}).get("ANA_SUBDELEGATION", "").lower() != "on":
+        granted = [server for server in servers if server.name == SUBDELEGATION_SERVER]
+        if granted:
+            servers = [server for server in servers if server.name != SUBDELEGATION_SERVER]
+            skipped = [
+                *skipped,
+                *(SkippedServer(server.name, "상위 작업이 하위 조사를 허용하지 않았습니다")
+                  for server in granted),
+            ]
     # Some CLIs start MCP subprocesses with a reduced environment. The hook
     # still sees the gate token, while these ANA servers can then send an
     # empty token and get a 403. Use their session-specific, owner-only
@@ -93,7 +108,7 @@ def resolve_for_role(
                 key: value for key, value in (env or {}).items()
                 if key in ("ANA_GATE_TOKEN", "ANA_GATE_URL", "ANA_GATE_ROLE", "ANA_GATE_AGENT_ID")
             }})
-            if server.name in {"ask", "delegate", "branch"} else server
+            if server.name in {"ask", "delegate", "branch", SUBDELEGATION_SERVER} else server
             for server in servers
         ]
     return servers, skipped

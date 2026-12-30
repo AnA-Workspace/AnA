@@ -127,8 +127,12 @@ def test_shipped_registry_exposes_read_tools_to_lead():
         "git", "postgres", "github", "ask", "schedule", "delegate", "branch", "figma", "playwright",
     }
     assert set(registry.names_for("worker")) == {
-        "git", "postgres", "github", "ask", "figma", "playwright",
+        "git", "postgres", "github", "ask", "figma", "playwright", "subdelegate",
     }
+    # Listed for workers but handed out only to a task the lead opted into
+    # (packages/mcp/wiring.py), and refused by the gate without a live grant.
+    subdelegate = next(server for server in registry.servers if server.name == "subdelegate")
+    assert subdelegate.roles == ("worker",) and subdelegate.enabled
 
 
 def test_playwright_is_headless_and_uses_isolated_profiles():
