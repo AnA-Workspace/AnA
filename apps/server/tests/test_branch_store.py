@@ -1,7 +1,9 @@
 """A branch as a registered workspace: created, merged, deleted."""
+import contextlib
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,7 +11,7 @@ import pytest_asyncio
 from packages.memory.db import EMBEDDING_DIMENSIONS
 
 from packages.orchestrator.branches import BranchError
-from packages.orchestrator import branch_store
+from packages.orchestrator import branch_store, branches
 from packages.orchestrator.branch_store import (
     create_branch,
     delete_branch,
@@ -19,6 +21,7 @@ from packages.orchestrator.branch_store import (
     prepare_delegated_branch,
 )
 from packages.orchestrator.workspaces import (
+    Workspace,
     create_workspace,
     get_workspace,
     list_branches,
@@ -230,6 +233,158 @@ async def test_disposable_generated_artifacts_do_not_block_retirement(workspace_
             (project.id,),
         )).fetchone()
     assert row == ("done", branch.id)
+
+
+class _RecordingPool:
+    """Answers the retirement queries without Postgres; Git stays real."""
+
+    def __init__(self):
+        self.sql = []
+
+    @contextlib.asynccontextmanager
+    async def connection(self):
+        yield self
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def execute(self, sql, params=()):
+        self.sql.append(sql)
+        found = (1,) if "FOR UPDATE" in sql else None
+        return SimpleNamespace(fetchone=AsyncMock(return_value=found))
+
+
+# Everything `uv venv` leaves for Git to report as ignored.
+VENV_FILES = (
+    ".gitignore", ".lock", "CACHEDIR.TAG", "pyvenv.cfg",
+    "bin/activate", "bin/activate.bat", "bin/activate.csh", "bin/activate.fish",
+    "bin/activate.nu", "bin/activate.ps1", "bin/activate.xsh",
+    "bin/activate_this.py", "bin/deactivate.bat", "bin/pydoc.bat",
+)
+VENV_LINKS = {"lib64": "lib", "bin/python": "/usr/bin/env", "bin/python3": "python", "bin/python3.13": "python"}
+
+
+@pytest_asyncio.fixture
+async def integrated_venv_branch(repo, monkeypatch):
+    (repo / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    _git("add", ".gitignore", cwd=repo)
+    _git("commit", "-m", "ignore virtualenv", cwd=repo)
+    checkout = await branches.create(str(repo), "worker", branch_name="feat/worker")
+    project = Workspace(id="proj", name="proj", path=str(repo))
+    branch = Workspace(id="proj--worker", name="worker", path=checkout.path, parent_id="proj",
+                       branch=checkout.branch, base_branch="main")
+    rows = {row.id: row for row in (project, branch)}
+    monkeypatch.setattr(branch_store, "get_workspace", AsyncMock(side_effect=lambda _, key: rows.get(key)))
+    path = Path(checkout.path)
+    (path / "worker.txt").write_text("done", encoding="utf-8")
+    _git("add", "worker.txt", cwd=path)
+    _git("commit", "-m", "worker", cwd=path)
+    _git("merge", "--no-ff", "--no-edit", "feat/worker", cwd=repo)
+    (path / ".venv/bin").mkdir(parents=True)
+    (path / ".venv/lib/python3.13/site-packages").mkdir(parents=True)
+    for name in VENV_FILES:
+        (path / ".venv" / name).write_text("*" if name == ".gitignore" else "generated\n", encoding="utf-8")
+    for name, target in VENV_LINKS.items():
+        (path / ".venv" / name).symlink_to(target)
+    return path
+
+
+async def test_integrated_branch_with_a_virtualenv_can_be_cleaned_up(integrated_venv_branch, repo):
+    # The project's own uncommitted edits are not part of a cleanup retry.
+    (repo / ".gitignore").write_text(".venv/\nuser-edit\n", encoding="utf-8")
+    pool = _RecordingPool()
+
+    outcome = await merge_branch(pool, "proj--worker", retire=True, require_clean=True, cleanup_only=True)
+
+    assert outcome.retired and not outcome.retirement_error
+    assert not integrated_venv_branch.exists()
+    assert _git("branch", "--list", "feat/worker", cwd=repo) == ""
+    assert any(sql.startswith("DELETE FROM workspaces") for sql in pool.sql)
+    assert (repo / ".gitignore").read_text(encoding="utf-8") == ".venv/\nuser-edit\n"
+
+
+@pytest.mark.parametrize("unsafe", ["not-a-venv", "unknown", "dirty", "unmerged", "mismatch", "active"])
+async def test_a_virtualenv_does_not_weaken_retirement_checks(integrated_venv_branch, repo, unsafe):
+    path = integrated_venv_branch
+    if unsafe == "not-a-venv":
+        (path / ".venv/pyvenv.cfg").unlink()
+    elif unsafe == "unknown":
+        (path / ".ana").mkdir()
+        (path / ".ana/notes.txt").write_text("local data", encoding="utf-8")
+    elif unsafe == "dirty":
+        (path / "draft.txt").write_text("unfinished", encoding="utf-8")
+    elif unsafe == "unmerged":
+        _git("commit", "--allow-empty", "-m", "later work", cwd=path)
+    elif unsafe == "mismatch":
+        _git("switch", "-c", "feat/other", cwd=path)
+    active = iter([False, True])
+    pool = _RecordingPool()
+
+    outcome = await merge_branch(
+        pool, "proj--worker", retire=True, require_clean=True, cleanup_only=True,
+        is_active=lambda: unsafe == "active" and next(active),
+    )
+
+    assert outcome.status == "failed" and not outcome.retired and outcome.retirement_error
+    assert (path / ".venv/bin/activate").is_file()
+    assert _git("branch", "--list", "feat/worker", cwd=repo)
+    assert not any(sql.startswith("DELETE") for sql in pool.sql)
+
+
+@pytest.mark.parametrize("relative", [
+    ".env", "notes.txt", "data.sqlite3", "bin/my-script", "bin/activate.local", "bin/python-notes",
+    "lib/python3.13/site-packages/local.py", "notes/bin/activate",
+    "__pycache__/notes.txt", "node_modules/notes.txt", "local.pyc",
+])
+async def test_user_data_inside_a_virtualenv_blocks_retirement(integrated_venv_branch, repo, relative):
+    unknown = integrated_venv_branch / ".venv" / relative
+    unknown.parent.mkdir(parents=True, exist_ok=True)
+    unknown.write_text("local data\n", encoding="utf-8")
+    pool = _RecordingPool()
+
+    outcome = await merge_branch(pool, "proj--worker", retire=True, require_clean=True, cleanup_only=True)
+
+    assert not outcome.retired
+    assert "Git이 추적하지 않는 데이터" in outcome.retirement_error
+    assert unknown.read_text(encoding="utf-8") == "local data\n"
+    assert _git("branch", "--list", "feat/worker", cwd=repo)
+    assert pool.sql == []
+
+
+def test_virtualenv_artifacts_must_have_the_generated_file_type(integrated_venv_branch):
+    path = integrated_venv_branch
+    for name, replacement in (("bin/python", "file"), ("bin/activate", "link")):
+        target = path / ".venv" / name
+        assert branch_store._is_disposable_ignored_path(path, f".venv/{name}")
+        target.unlink()
+        if replacement == "file":
+            target.write_text("custom\n", encoding="utf-8")
+        else:
+            target.symlink_to("/usr/bin/env")
+        assert not branch_store._is_disposable_ignored_path(path, f".venv/{name}")
+
+
+def test_only_a_real_virtualenv_is_disposable(tmp_path):
+    venv = tmp_path / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/activate").write_text("generated\n", encoding="utf-8")
+    assert not branch_store._is_disposable_ignored_path(tmp_path, ".venv/bin/activate")
+
+    outside = tmp_path / "outside.cfg"
+    outside.write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv / "pyvenv.cfg").symlink_to(outside)
+    assert not branch_store._is_disposable_ignored_path(tmp_path, ".venv/bin/activate")
+
+    (venv / "pyvenv.cfg").unlink()
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    assert branch_store._is_disposable_ignored_path(tmp_path, ".venv/bin/activate")
+    assert branch_store._is_disposable_ignored_path(tmp_path, ".venv/pyvenv.cfg")
+
+    (tmp_path / "linked").mkdir()
+    (tmp_path / "linked/.venv").symlink_to(venv, target_is_directory=True)
+    assert not branch_store._is_disposable_ignored_path(tmp_path, "linked/.venv/bin/activate")
+    assert not branch_store._is_disposable_ignored_path(tmp_path, "linked/.venv")
 
 
 @pytest.mark.parametrize("relative", [".env", "notes/local.txt", " .next/cache.bin", ".next/.git/notes.txt"])
