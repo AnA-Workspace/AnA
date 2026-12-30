@@ -174,7 +174,8 @@ from apps.server.app.runners import (
 from packages.orchestrator.workspaces import WorkspacePathError, ensure_workspace, get_workspace
 from packages.observability.metrics import active_sessions
 from packages.orchestrator.handoff import AGENTS
-from packages.orchestrator.routing import AUTO
+from packages.orchestrator.profiles import parse_profile
+from packages.orchestrator.routing import AUTO, load_routing_table
 from apps.server.app.delegation import DelegationManager, run_routed_task
 from apps.server.app.workspace_dev_store import persist_task
 from packages.orchestrator.settings import (
@@ -1521,7 +1522,8 @@ async def _build_runner(
             "Handle this event for the existing goal. Resume interrupted work with "
             "delegate.run_task(workspace_id=...) on the preserved branch. For a checkout mismatch, "
             "report the blocker and preserve the checkout; retry only after the mismatch is resolved. If no checkout exists, "
-            "cancel the interrupted task and reassign its stored requirements. "
+            "cancel the interrupted task and reassign its stored requirements with the same profile, "
+            "and the same tier when its tier_source is explicit. "
             "Use current PROJECT STATE when an event predates a user edit. Answer worker questions with "
             "delegate.answer_question. Review completed branches, integrate and verify them. "
             "Delegate corrections or next steps within the original goal when needed. "
@@ -1553,9 +1555,12 @@ async def _build_runner(
                    json.dumps({"planned": True, "result": result}, ensure_ascii=False))
 
     async def report_delegation(task_id: str, result: dict) -> None:
+        card = gate_session.native_agents.get(f"routed:{task_id}")
+        if card is not None and card.get("started_at"):
+            # Failover can end below the assigned tier, so keep what actually ran.
+            result = {**result, "route": {key: card.get(key) for key in ("agent", "model", "tier")}}
         await coordinator.finish_task(task_id, result)
         record = coordinator.state["tasks"][task_id]
-        card = gate_session.native_agents.get(f"routed:{task_id}")
         if card is not None:
             card.update(status=record["status"], error=record.get("error", ""), revision=record["revision"])
             card.update({key: record[key] for key in ("commit", "preparation", "execution", "verification") if key in record})
@@ -1616,10 +1621,14 @@ async def _build_runner(
                               name: str = "", branch_name: str = "", tier: str = "",
                               verify: str = "", goal_id: str = "",
                               needs: list[str] | None = None, priority: int = 0,
-                              workspace_id: str = "") -> dict:
+                              workspace_id: str = "", profile: str = "") -> dict:
         if task_id:
             return await delegations.request(gate_session.turn_generation, title, prompt,
                                              lambda: None, task_id)
+        try:
+            profile = parse_profile(profile)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
         await coordinator.load()
         if not workspace_id:
             problem = conventional_problem(branch_name)
@@ -1630,6 +1639,7 @@ async def _build_runner(
         goal_id = goal_id or coordinator.current_goal
         request_prompt = prompt + "\n[ASSIGNMENT] " + json.dumps({
             "goal_id": goal_id, "workspace_id": workspace_id, "needs": needs or [],
+            **({"profile": profile} if profile else {}),
         }, sort_keys=True)
         key = (gate_session.turn_generation, title, request_prompt, name, branch_name, tier, verify)
         existing = delegations.by_request.get(key)
@@ -1663,9 +1673,24 @@ async def _build_runner(
                 return {"status": "error", "error": detail, "workspace_id": workspace_id,
                         "preparation": {"status": "failed", "stage": "startup", "detail": detail}}
         new_task_id = uuid.uuid4().hex
+        parent_tier = gate_session.current_tier
+        worker_profile, worker_tier = profile, tier
+        if workspace_id:
+            previous_profile, previous_tier = coordinator.assigned_role(workspace_id)
+            worker_profile = profile or previous_profile
+            # An inherited tier may have been removed from the settings since.
+            if worker_profile == previous_profile and previous_tier in load_routing_table().tiers:
+                worker_tier = tier or previous_tier
+
+        def assigned_tier():
+            return load_routing_table().delegation_tier(
+                parent_tier=parent_tier, override=worker_tier, profile=worker_profile)
+
         try:
+            target_tier, tier_source = assigned_tier()
             await coordinator.add_task(new_task_id, title, prompt, goal_id, needs or [], priority,
-                                       workspace_id=workspace_id, verify=verify)
+                                       workspace_id=workspace_id, verify=verify, profile=worker_profile,
+                                       tier=target_tier, tier_source=tier_source)
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
         for need in needs or []:
@@ -1675,7 +1700,6 @@ async def _build_runner(
                     future = asyncio.get_running_loop().create_future()
                     future.set_result({**previous, "status": "done"})
                     delegations.by_id[need] = future
-        parent_tier = gate_session.current_tier
         parent_agent = gate_session.current_agent or ""
         parent_model = gate_session.current_model
         parent_effort = gate_session.current_effort
@@ -1686,6 +1710,8 @@ async def _build_runner(
             "agent": parent_agent or "auto", "model": parent_model, "goal_id": goal_id,
             "revision": 1, "priority": priority, "prompt": mask_secrets(prompt, registered_secrets),
             "turn_client_id": origin_client_id, "tools": [], "blocks": [], "output": "",
+            **({"profile": worker_profile} if worker_profile else {}),
+            **({"tier": target_tier} if target_tier else {}),
         }
         gate_session.native_agents[f"routed:{new_task_id}"] = queued_card
         await gate_session.send({"type": "subagent", "text": "", "session_id": None,
@@ -1701,6 +1727,11 @@ async def _build_runner(
 
         async def spawn() -> dict:
             record = coordinator.state["tasks"][new_task_id]
+            try:
+                # Routing may have been edited while this task was queued.
+                record["tier"], record["tier_source"] = assigned_tier()
+            except ValueError as exc:
+                return {"status": "error", "error": str(exc)}
             record["status"] = "running"
             await coordinator.save()
             upstream = []
@@ -1713,7 +1744,8 @@ async def _build_runner(
                 upstream.append({**result, "id": need})
 
             async def checkout_started(identity):
-                record.update(identity)
+                card = gate_session.native_agents[f"routed:{new_task_id}"]
+                record.update(identity, route={key: card.get(key) for key in ("agent", "model", "tier")})
                 await coordinator.save()
 
             return await run_routed_task(
@@ -1731,7 +1763,8 @@ async def _build_runner(
                 save_branch_turn=save_branch_turn,
                 prepare_task_branch=prepare_task_branch,
                 branch_send=app.state.runners.publish_external,
-                name=name, branch_name=branch_name, parent_tier=parent_tier, tier=tier,
+                name=name, branch_name=branch_name, parent_tier=parent_tier, tier=worker_tier,
+                profile=worker_profile,
                 parent_agent=parent_agent, parent_model=parent_model, parent_effort=parent_effort,
                 verify=lambda: record.get("verify", ""), task_id=new_task_id, control=coordinator.controls[new_task_id],
                 project_context=coordinator.context, upstream=tuple(upstream),

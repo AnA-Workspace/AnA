@@ -5,6 +5,7 @@ import sys
 import urllib.request
 
 from packages.orchestrator.branch_names import conventional_problem
+from packages.orchestrator.profiles import PROFILES, parse_profile
 
 TOOL_NAME = "run_task"
 TOOL = {
@@ -25,9 +26,16 @@ TOOL = {
             "name": {"type": "string", "description": "Optional human-readable name for the persistent task branch; defaults to title"},
             "branch": {"type": "string", "description": "Required for a new task (not when resuming with workspace_id or task_id). The exact Git branch name you choose from the request, in type/kebab-case with meaningful English words, e.g. feat/config-ui-improve or fix/docs-bugs (types: feat, fix, docs, refactor, test, chore, hotfix, release; lowercase a-z0-9 and hyphens, one slash, at most 60 chars). An invalid name is rejected before any work starts, and an existing name is rejected"},
             "verify": {"type": "string", "description": "Executable acceptance check, run by ANA before completion"},
+            "profile": {
+                "type": "string", "enum": list(PROFILES),
+                "description": "Specialist role for the worker, chosen by the task's main work: "
+                + "; ".join(f"{name} = {profile.use_for}" for name, profile in PROFILES.items())
+                + ". Adds role instructions and a default tier; grants no permission. Omit when none fits. "
+                "Resuming with workspace_id keeps the previous profile when omitted.",
+            },
             "tier": {
                 "type": "string", "maxLength": 64,
-                "description": "Use an exact configured name from the lead instructions. Honor the user's choice; otherwise choose by task complexity or omit for the default.",
+                "description": "Use an exact configured name from the lead instructions. Honor the user's choice; otherwise choose by task complexity or omit for the default. With a profile, omit it to use the profile's tier; an explicit tier wins.",
             },
             "task_id": {"type": "string", "description": "ID returned while running; resumes waiting for that same task"},
         },
@@ -136,6 +144,10 @@ def _call(arguments: dict) -> dict:
     name = str(arguments.get("name") or "").strip()
     branch = str(arguments.get("branch") or "").strip()
     tier = str(arguments.get("tier") or "").strip()
+    try:
+        profile = parse_profile(arguments.get("profile"))
+    except ValueError as exc:
+        return {"content": [{"type": "text", "text": f"nothing was started. {exc}"}], "isError": True}
     if not task_id and (not title or not prompt):
         return {"content": [{"type": "text", "text": "title and prompt, or task_id, are required"}], "isError": True}
     if not task_id and not str(arguments.get("workspace_id") or "").strip():
@@ -151,6 +163,7 @@ def _call(arguments: dict) -> dict:
                          "name": name, "branch": branch,
                          **({"verify": str(arguments["verify"])} if arguments.get("verify") else {}),
                          **({"tier": tier} if tier else {}),
+                         **({"profile": profile} if profile else {}),
                          **{key: arguments[key] for key in ("goal_id", "needs", "priority", "workspace_id") if key in arguments}}).encode("utf-8"),
         headers={
             "content-type": "application/json",

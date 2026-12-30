@@ -178,7 +178,8 @@ class ProjectCoordinator:
             summary["acceptance"] = {"met": report["met"], "total": report["total"]}
         return summary
 
-    async def add_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify=""):
+    async def add_task(self, task_id, title, prompt, goal_id, needs, priority, *, workspace_id="", verify="",
+                       profile="", tier="", tier_source=""):
         await self.load()
         goal = self.state["goals"].get(goal_id)
         if goal is None or goal["status"] != "active":
@@ -208,9 +209,22 @@ class ProjectCoordinator:
         }
         if workspace_id:
             self.state["tasks"][task_id]["workspace_id"] = workspace_id
+            # JSONB does not keep key order, so the latest resume is numbered.
+            self.state["tasks"][task_id]["run"] = 1 + max((t.get("run", 0) for t in previous), default=0)
         if verify:
             self.state["tasks"][task_id]["verify"] = verify
+        self.state["tasks"][task_id].update({key: value for key, value in (
+            ("profile", profile), ("tier", tier), ("tier_source", tier_source),
+        ) if value})
         await self.save()
+
+    def assigned_role(self, workspace_id):
+        """Profile and explicit tier of the latest task on this branch, so a
+        resumed worker keeps its role. Unprofiled tasks carry nothing over."""
+        task = max((t for t in self.state["tasks"].values() if t.get("workspace_id") == workspace_id),
+                   key=lambda t: t.get("run", 0), default={})
+        profile = task.get("profile", "")
+        return profile, task.get("tier", "") if profile and task.get("tier_source") == "explicit" else ""
 
     async def finish_task(self, task_id, result):
         task = self.state["tasks"][task_id]
@@ -219,6 +233,7 @@ class ProjectCoordinator:
         task.update({key: result[key] for key in (
             "status", "workspace_id", "workspace_path", "branch", "commit", "base_commit",
             "worker_base_commit", "execution", "verification", "preparation", "error",
+            "route",
         ) if key in result})
         if result.get("revision", task["revision"]) != task["revision"]:
             task["status"] = "superseded"

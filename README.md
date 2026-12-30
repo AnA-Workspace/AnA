@@ -753,6 +753,13 @@ shadcn/ui CLI로 생성했고(`base-nova` 스타일, Base UI 프리미티브) �
   실행되고, 브랜치 대화에 진행 상황이 표시됩니다. 완료 보고를 받은 리드가
   `branch.merge_branch`로 병합합니다. 리드가 `retire=true`를 전달하면 병합 후
   브랜치를 정리하고 대화 기록을 원래 워크스페이스로 옮깁니다.
+- 리드는 `run_task`의 `profile`로 작업에 맞는 전문 역할을 고를 수 있습니다:
+  `architect`·`reviewer`(Extra), `frontend`·`backend`·`debugger`·`integrator`(High),
+  `researcher`·`tester`(Medium), `explorer`(Low). 프로필은 역할 지침과 기본 단계를
+  정할 뿐 권한을 바꾸지 않습니다. `tier`를 직접 지정하면 그 값이 우선하고, 프로필을
+  생략하면 기존처럼 리드보다 한 단계 아래에서 시작합니다. 프로필별 단계는
+  `routing.yaml`의 `profiles`에서 바꿀 수 있습니다
+  (`packages/orchestrator/profiles.py`).
 - `ANA_MAX_SUBAGENTS`(기본값 5)가 동시 실행 수를 제한하고, 초과한 작업은
   대기합니다.
 - 워커는 경과 시간이 아니라 침묵으로 제한됩니다.

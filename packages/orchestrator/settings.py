@@ -17,6 +17,7 @@ import yaml
 
 from packages.adapters.env_builder import default_mode_from_settings
 from packages.orchestrator.handoff import AGENTS, DEFAULT_AGENT
+from packages.orchestrator.profiles import PROFILES
 from packages.orchestrator.routing import DEFAULT_RULES_PATH, DEFAULT_TIERS, ModelLadder, load_routing_table
 
 SYSTEM_PROMPT_FILENAME = "system_prompt.txt"
@@ -120,6 +121,7 @@ def read_routing_structured() -> dict:
             str(name): _rung_dicts(rungs)
             for name, rungs in (raw.get("workers") or {}).items()
         },
+        **({"profiles": raw["profiles"]} if raw.get("profiles") else {}),
     }
 
 
@@ -134,6 +136,14 @@ def write_routing_structured(data: dict) -> None:
     }
     if workers:
         document["workers"] = workers
+    profiles = data.get("profiles")
+    if profiles is None:
+        # The form does not edit these. Keep them, minus any whose tier this
+        # edit removed, which would otherwise make every save fail.
+        profiles = {name: tier for name, tier in (read_routing_structured().get("profiles") or {}).items()
+                    if tier in document["tiers"]}
+    if profiles:
+        document["profiles"] = profiles
     body = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     write_routing(ROUTING_HEADER + "\n" + body)
 
@@ -511,6 +521,23 @@ def delegation_tier_guidance() -> str:
     )
 
 
+def delegation_profile_guidance() -> str:
+    ladder = load_routing_table()
+    lines = "\n".join(
+        f"- {name} ({ladder.profile_tier(name) or 'default tier'}): {profile.use_for}"
+        for name, profile in PROFILES.items()
+    )
+    return (
+        "Set delegate.run_task's `profile` to the specialist that matches the task's main work:\n"
+        f"{lines}\n"
+        "A profile adds role instructions and starts at the tier shown. With a profile, omit `tier` "
+        "unless the user chose one or the task clearly needs another; an explicit `tier` always wins. "
+        "Omit `profile` when none fits. A profile grants no permission and enforces none: every new "
+        "task still needs a branch. Resuming with workspace_id keeps the previous profile and its "
+        "explicit tier unless you pass new ones, and control_task updates keep both."
+    )
+
+
 def system_prompt_for(agent: str, role: str = "lead") -> Optional[str]:
     """The prompt as each CLI takes it.
 
@@ -524,6 +551,7 @@ def system_prompt_for(agent: str, role: str = "lead") -> Optional[str]:
     parts = [LEAD_INSTRUCTIONS if role == "lead" else WORKER_INSTRUCTIONS]
     if role == "lead":
         parts.append("For each delegate.run_task call: " + delegation_tier_guidance())
+        parts.append(delegation_profile_guidance())
     commit_rule = _commit_rule()
     if commit_rule:
         parts.append(commit_rule)
