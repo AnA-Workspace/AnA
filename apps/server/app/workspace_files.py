@@ -1,5 +1,6 @@
 """Browse and edit text files inside a workspace checkout."""
 
+import errno
 import hashlib
 import mimetypes
 import os
@@ -7,6 +8,8 @@ import re
 import stat
 import subprocess
 import time
+import uuid
+from contextlib import contextmanager
 from tempfile import NamedTemporaryFile
 from pathlib import Path
 
@@ -18,6 +21,8 @@ from packages.orchestrator.workspaces import get_workspace
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/files")
 MAX_TEXT_BYTES = 1024 * 1024
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_INTERNAL_PREFIXES = (".ana-restore-", ".ana-edit-", ".ana-upload-")
 _git_status_cache: dict[str, tuple[float, dict[str, str], bool]] = {}
 
 
@@ -29,7 +34,7 @@ async def _location(request: Request, workspace_id: str, relative: str) -> tuple
     if relative.startswith("/") or "\\" in relative or "\x00" in relative:
         raise HTTPException(400, "invalid file path")
     parts = Path(relative).parts
-    if any(part in ("..", ".git") or part.startswith(".ana-restore-") for part in parts):
+    if any(part in ("..", ".git") or part.startswith(_INTERNAL_PREFIXES) for part in parts):
         raise HTTPException(400, "invalid file path")
     target = root.joinpath(*parts)
     # Refuse symlinks even if they happen to point back into the checkout.
@@ -129,7 +134,7 @@ async def list_files(request: Request, workspace_id: str, path: str = "") -> dic
         for name in changes for index in range(1, len(name.split("/")))
     }
     children = [child for child in directory.iterdir()
-                if child.name != ".git" and not child.name.startswith(".ana-restore-") and not child.is_symlink()]
+                if child.name != ".git" and not child.name.startswith(_INTERNAL_PREFIXES) and not child.is_symlink()]
     ignored = _git_ignored(root, [child.relative_to(root).as_posix() for child in children]) if git else {}
     entries = []
     for child in children:
@@ -232,6 +237,101 @@ async def preview_file(request: Request, workspace_id: str, path: str) -> FileRe
 class FileUpdate(BaseModel):
     content: str
     revision: str
+
+
+@contextmanager
+def _upload_directory(root: Path, parts: tuple[str, ...]):
+    # Walk existing directories without following links, including links swapped
+    # in after _location checked the path. Keep the parent pinned during I/O.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(root, flags)
+    try:
+        for part in parts:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@router.post("/upload", status_code=201)
+async def upload_file(request: Request, workspace_id: str, path: str) -> dict:
+    root, target = await _location(request, workspace_id, path)
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise HTTPException(400, "invalid file path")
+    checkpoints = getattr(request.app.state, "message_checkpoints", None)
+    if checkpoints is not None and root in checkpoints.restores:
+        raise HTTPException(409, "이 작업 공간에서 코드 복원이 진행 중입니다.")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
+        raise HTTPException(415, "expected application/octet-stream")
+    length = request.headers.get("content-length")
+    if length is not None:
+        if not length.isascii() or not length.isdecimal():
+            raise HTTPException(400, "invalid content length")
+        normalized = length.lstrip("0") or "0"
+        if len(normalized) > len(str(MAX_UPLOAD_BYTES)) or int(normalized) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "file is too large to upload")
+
+    try:
+        with _upload_directory(root, tuple(parts[:-1])) as directory:
+            try:
+                os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise HTTPException(409, "file already exists")
+            temporary = f".ana-upload-{uuid.uuid4().hex}"
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            created = os.fstat(descriptor)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    size = 0
+                    async for chunk in request.stream():
+                        size += len(chunk)
+                        if size > MAX_UPLOAD_BYTES:
+                            raise HTTPException(413, "file is too large to upload")
+                        for offset in range(0, len(chunk), 64 * 1024):
+                            stream.write(chunk[offset:offset + 64 * 1024])
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if checkpoints is not None and root in checkpoints.restores:
+                    raise HTTPException(409, "이 작업 공간에서 코드 복원이 진행 중입니다.")
+                # Recheck the parent after streaming; a renamed directory or
+                # replacement symlink must not redirect the published file.
+                with _upload_directory(root, tuple(parts[:-1])) as current:
+                    latest, original = os.fstat(current), os.fstat(directory)
+                    if (latest.st_dev, latest.st_ino) != (original.st_dev, original.st_ino):
+                        raise HTTPException(409, "upload directory changed")
+                # link() publishes a completed file exclusively: never replace
+                # a competing upload, editor save, directory, or symlink.
+                os.link(temporary, parts[-1], src_dir_fd=directory,
+                        dst_dir_fd=directory, follow_symlinks=False)
+            finally:
+                try:
+                    remaining = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if (remaining.st_dev, remaining.st_ino) == (created.st_dev, created.st_ino):
+                        os.unlink(temporary, dir_fd=directory)
+    except FileExistsError as exc:
+        raise HTTPException(409, "file already exists") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "directory not found") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise HTTPException(400, "invalid upload directory") from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            raise HTTPException(403, "cannot write to upload directory") from exc
+        raise HTTPException(500, "file upload failed") from exc
+
+    _git_status_cache.pop(str(root), None)
+    if checkpoints is not None:
+        checkpoints.overlaps.update(checkpoints.turns.get(root, ()))
+    return {"path": target.relative_to(root).as_posix()}
 
 
 @router.put("/content")
