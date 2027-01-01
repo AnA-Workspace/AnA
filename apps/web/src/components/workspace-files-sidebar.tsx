@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ChevronDownIcon, ChevronRightIcon, FolderIcon, GitBranchIcon, GitCommitHorizontalIcon, RefreshCwIcon } from "lucide-react";
-import { CodeServerButton, useCodeServerLauncher } from "@/components/code-server-button";
 import { GitGraph } from "@/components/git-graph";
 import { WorkspaceAction } from "@/components/workbench-controls";
 import { Button } from "@/components/ui/button";
@@ -184,7 +183,6 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
   const [revision, setRevision] = useState(0);
   const lastRefresh = useRef(0);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
-  const codeServer = useCodeServerLauncher(workspaceId);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -234,15 +232,8 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
       <div className="flex min-w-0 items-center gap-2 text-xs">
         <GitBranchIcon className="size-3.5 shrink-0 text-primary" />
         <span className="min-w-0 flex-1 truncate font-mono font-medium" title={listing.branch ?? "분리된 HEAD"}>{listing.branch ?? "분리된 HEAD"}</span>
-        <CodeServerButton busy={codeServer.busy} onClick={codeServer.launch} />
       </div>
       <div className="text-[11px] text-muted-foreground">{changes || "변경 사항 없음"}</div>
-      {codeServer.error && <p role="alert" className="break-words text-xs text-destructive">{codeServer.error}</p>}
-      {codeServer.fallbackUrl && <p role="status" className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-        <span>새 탭이 차단되었습니다.</span>
-        <a href={codeServer.fallbackUrl} target="_blank" rel="noopener noreferrer"
-          className="font-medium text-foreground underline underline-offset-2 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">VS Code 열기</a>
-      </p>}
     </div>}
     {error && <p role="alert" className="shrink-0 px-4 py-2 text-xs text-destructive">프로젝트 폴더를 읽지 못했습니다.</p>}
     <TabsContent value="files" className="min-h-0 overflow-auto">

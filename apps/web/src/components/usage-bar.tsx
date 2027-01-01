@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ChevronDownIcon, CircleDotIcon, RefreshCwIcon } from "lucide-react";
 import {
   ClaudeIcon,
@@ -65,12 +65,11 @@ function resetLabel(epochSeconds: number | null): string | null {
   return sameDay ? clock : `${at.getMonth() + 1}/${at.getDate()} ${clock}`;
 }
 
-/** Status bar: how close each CLI is to its limits.
+/** How close each CLI is to its limits, at the foot of the sidebar.
  *
- *  Only the five-hour window is on screen. It is the one that decides whether
- *  the next turn routes somewhere else, while the weekly figure changes slowly
- *  enough to be something you look up — so it lives in the tooltip, next to
- *  when each window rolls over. */
+ *  Closed, it is one row with the fullest window. Open, the details grow
+ *  upward from that row and scroll past a fixed height, so the toggle stays
+ *  under the pointer and the project list keeps its room. */
 export function UsageBar({
   refreshKey = 0,
   totalCostUsd = 0,
@@ -91,11 +90,13 @@ export function UsageBar({
   // per-conversation figures are left off rather than reading "$0.00 · 0 tok"
   // on every settings page.
   const spent = totalCostUsd > 0 || totalTokens > 0;
-  const [usage, setUsage] = useState<UsageSnapshot>({});
+  const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [report, setReport] = useState<UsageReport | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [syncing, setSyncing] = useState(false);
   // Closed by default: this is reference, not something being watched.
   const [open, setOpen] = useState(false);
+  const detailsId = useId();
   const loadState = useRef({ mounted: false, request: 0 });
 
   const refresh = useCallback(() => {
@@ -104,10 +105,15 @@ export function UsageBar({
       (agents) => {
         if (loadState.current.mounted && loadState.current.request === request) {
           setUsage(agents);
+          setLoadFailed(false);
         }
       },
       () => {
-        // A missing status bar is not worth surfacing an error for.
+        // Said only inside the open details, and only while there are no
+        // earlier figures to keep showing.
+        if (loadState.current.mounted && loadState.current.request === request) {
+          setLoadFailed(true);
+        }
       },
     );
   }, []);
@@ -176,7 +182,7 @@ export function UsageBar({
     }
   };
 
-  const agents = Object.entries(usage);
+  const agents = Object.entries(usage ?? {});
   // The fullest window across the CLIs: the one figure that decides whether
   // the row is worth opening at all.
   const tightest = agents.reduce((highest, [, data]) => {
@@ -187,135 +193,120 @@ export function UsageBar({
     return Math.max(highest, value);
   }, 0);
 
-  if (!open) {
-    // Four meters and a cost took two rows on a phone, under the composer,
-    // for numbers that move in percents. Closed, they are one line.
-    return (
-      <footer className="flex shrink-0 items-center gap-3 border-t border-border px-4 py-2 text-xs text-muted-foreground">
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-expanded={false}
-          className="-mx-2 flex min-w-0 items-center gap-2 rounded px-2 py-1 transition-colors hover:text-foreground"
-        >
-          <ChevronDownIcon className="size-3.5 shrink-0 -rotate-90" />
-          <span className="tabular-nums">
-            {agents.length === 0 ? "사용량" : `한도 ${percent(tightest)}`}
-          </span>
-          {spent && (
-            <span className="tabular-nums">
-              ${totalCostUsd.toFixed(2)} · {compactTokens(totalTokens)} tok
-            </span>
-          )}
-        </button>
-      </footer>
-    );
-  }
-
   return (
-    // Generous vertical padding: this is the last row on screen, and a tight
-    // one reads as clipped against the window edge.
-    <footer className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 border-t border-border px-4 py-3 text-xs text-muted-foreground">
-      <button
-        type="button"
-        onClick={() => setOpen(false)}
-        aria-expanded={true}
-        aria-label="사용량 접기"
-        className="-m-1 rounded p-1 transition-colors hover:text-foreground"
-      >
-        <ChevronDownIcon className="size-3.5" />
-      </button>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <button
-              type="button"
-              onClick={() => void sync()}
-              disabled={syncing}
-              aria-label="사용량 즉시 동기화"
-              className="-m-1 rounded p-1 text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
-            >
-              <RefreshCwIcon className={cn("size-3.5", syncing && "animate-spin")} />
-            </button>
-          }
-        />
-        <TooltipContent>
-          사용량 즉시 동기화 · 각 CLI 계정의 한도 API를 다시 읽습니다
-        </TooltipContent>
-      </Tooltip>
+    <section
+      aria-label="사용량"
+      className="flex shrink-0 flex-col border-t border-sidebar-border pt-1 text-xs text-muted-foreground"
+    >
+      {open && (
+        <div
+          id={detailsId}
+          role="group"
+          aria-label="사용량 상세"
+          tabIndex={0}
+          className="flex max-h-[min(18rem,30svh)] flex-col gap-3 overflow-y-auto overscroll-contain rounded-md px-2 py-2 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none focus-visible:ring-inset"
+        >
+          {agents.length === 0 ? (
+            <p>
+              {usage ? "아직 집계된 사용량이 없습니다"
+                : loadFailed ? "사용량을 불러오지 못했습니다"
+                : "사용량을 불러오는 중…"}
+            </p>
+          ) : (
+            agents.map(([agent, data]) => {
+              // The short window first, then whatever the plan's long one is:
+              // a week for Claude and Codex, the calendar month for Kimi and
+              // old TAPIE plan. Reading the second one by name assumed every plan had the
+              // same shape.
+              const fiveHour = data.windows.find((w) => w.key === "five_hour") ?? data.windows[0];
+              const longer = data.windows.find((w) => w.key !== fiveHour?.key);
+              const Icon = AGENT_ICON[agent] ?? CircleDotIcon;
+              const failure = failingAgents[agent];
+              return (
+                <div key={agent} className="flex flex-col gap-1">
+                  <div className="flex items-center gap-1.5 text-sidebar-foreground">
+                    <Icon className={cn("size-3.5 shrink-0", failure && "text-destructive")} aria-hidden="true" mono={!!failure} />
+                    <span>{agentName(agent)}</span>
+                  </div>
+                  {/* A CLI with no window to read, such as OpenCode, which
+                      exposes no quota API. It is still routable, so it is
+                      listed, without a meter ANA would have had to invent. */}
+                  {!fiveHour && <span>한도 정보 없음</span>}
+                  {[fiveHour, longer].map((window) => window && (
+                    <div key={window.key} className="flex flex-wrap items-center gap-x-1.5 tabular-nums">
+                      <span>{window.label} {percent(window.utilization)}</span>
+                      {window.utilization !== null && <progress className="workbench-meter w-10"
+                        value={Math.min(1, Math.max(0, window.utilization))} max={1}
+                        aria-label={`${agentName(agent)} ${window.label} 한도 사용량`} />}
+                      {resetLabel(window.resets_at) && <span className="ml-auto">초기화 {resetLabel(window.resets_at)}</span>}
+                      {spentLabel(window) && <span className="w-full">{spentLabel(window)}</span>}
+                    </div>
+                  ))}
+                  {failure && <span className="wrap-anywhere text-destructive">직전 호출 실패: {failure}</span>}
+                </div>
+              );
+            })
+          )}
 
-      {agents.length === 0 ? (
-        <span>아직 집계된 사용량이 없습니다</span>
-      ) : (
-        agents.map(([agent, data]) => {
-          // The short window first, then whatever the plan's long one is:
-          // a week for Claude and Codex, the calendar month for Kimi and
-          // old TAPIE plan. Reading the second one by name assumed every plan had the
-          // same shape.
-          const fiveHour = data.windows.find((w) => w.key === "five_hour") ?? data.windows[0];
-          const longer = data.windows.find((w) => w.key !== fiveHour?.key);
-          const Icon = AGENT_ICON[agent] ?? CircleDotIcon;
-          const failure = failingAgents[agent];
-          if (!fiveHour) {
-            // A CLI with no window to read — OpenCode, which exposes no usage
-            // or quota API at all. The mark still earns its place: it says the
-            // CLI is routable, and it turns red when its last call failed.
-            // What it must not do is show a meter ANA would have had to invent.
-            return (
-              <div key={agent} className="flex flex-wrap items-center gap-1.5">
-                <Icon className={cn("size-3.5 shrink-0", failure && "text-destructive")} aria-hidden="true" mono={!!failure} />
-                <span>{agentName(agent)}: 한도 정보 없음</span>
-                {failure && <span className="break-words text-destructive">직전 호출 실패: {failure}</span>}
-              </div>
-            );
-          }
-          return (
-            <div key={agent} className="flex flex-wrap items-center gap-1.5">
-              <Icon className={cn("size-3.5 shrink-0", failure && "text-destructive")} aria-hidden="true" mono={!!failure} />
-              <span>{agentName(agent)}</span>
-              <span className="tabular-nums">{fiveHour.label} {percent(fiveHour.utilization)}</span>
-              {fiveHour.utilization !== null && <progress className="workbench-meter w-12"
-                value={Math.min(1, Math.max(0, fiveHour.utilization))} max={1}
-                aria-label={`${agentName(agent)} ${fiveHour.label} 한도 사용량`} />}
-              {resetLabel(fiveHour.resets_at) && <span>초기화 {resetLabel(fiveHour.resets_at)}</span>}
-              {longer && <span className="tabular-nums">· {longer.label} {percent(longer.utilization)}{resetLabel(longer.resets_at) ? ` · 초기화 ${resetLabel(longer.resets_at)}` : ""}</span>}
-              {spentLabel(fiveHour) && <span>({spentLabel(fiveHour)})</span>}
-              {spentLabel(longer ?? fiveHour) && longer && <span>({spentLabel(longer)})</span>}
-              {failure && <span className="break-words text-destructive">직전 호출 실패: {failure}</span>}
+          {/* Monthly ledger: what ANA actually measured, separate from the
+              provider's rolling windows above. Unknown cost says "미확인" rather
+              than claiming a measured zero. */}
+          {report && (
+            <div className="flex flex-col gap-1 border-t border-sidebar-border pt-2">
+              <span className="text-sidebar-foreground">이번 달 집계</span>
+              {Object.entries(report.agents)
+                .filter(([, data]) => data.runs > 0 || data.budget.tokens !== null || data.budget.usd !== null)
+                .map(([agent, data]) => (
+                  <span key={agent} className="wrap-anywhere tabular-nums">
+                    {agentName(agent)} {compactTokens(data.tokens)} tok · {usdLabel(data.usd)}
+                    {(data.budget.tokens !== null || data.budget.usd !== null) &&
+                      ` / ${budgetLabel(data.budget.tokens, data.budget.usd)}`}
+                    {data.blocked_reason && (
+                      <span className="text-destructive"> · {data.blocked_reason}</span>
+                    )}
+                  </span>
+                ))}
             </div>
-          );
-        })
-      )}
-
-      {/* Monthly ledger: what ANA actually measured, separate from the
-          provider's rolling windows above. Unknown cost says "미확인" rather
-          than claiming a measured zero. */}
-      {report && (
-        <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2">
-          <span>이번 달 집계</span>
-          {Object.entries(report.agents)
-            .filter(([, data]) => data.runs > 0 || data.budget.tokens !== null || data.budget.usd !== null)
-            .map(([agent, data]) => (
-              <span key={agent} className="tabular-nums">
-                {agentName(agent)} {compactTokens(data.tokens)} tok · {usdLabel(data.usd)}
-                {(data.budget.tokens !== null || data.budget.usd !== null) &&
-                  ` / ${budgetLabel(data.budget.tokens, data.budget.usd)}`}
-                {data.blocked_reason && (
-                  <span className="ml-1 text-destructive">· {data.blocked_reason}</span>
-                )}
-              </span>
-            ))}
+          )}
         </div>
       )}
 
-      {/* This conversation, in two figures. The caveat that Codex and Kimi
-          report no price was a sentence explaining a number nobody had asked
-          about yet. */}
-      {spent && (
-        <span className="ml-auto tabular-nums">
-          ${totalCostUsd.toFixed(2)} · {compactTokens(totalTokens)} tok
-        </span>
-      )}
-    </footer>
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+          aria-controls={open ? detailsId : undefined}
+          className="workbench-touch flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none max-md:min-h-11 pointer-coarse:min-h-11"
+        >
+          <ChevronDownIcon aria-hidden="true" className={cn("size-3.5 shrink-0", !open && "rotate-180")} />
+          <span className="flex min-w-0 flex-1 flex-wrap justify-between gap-x-2 tabular-nums">
+            <span>{agents.length === 0 ? "사용량" : `사용량 한도 ${percent(tightest)}`}</span>
+            {/* This conversation, in two figures. */}
+            {spent && (
+              <span>${totalCostUsd.toFixed(2)} · {compactTokens(totalTokens)} tok</span>
+            )}
+          </span>
+        </button>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                onClick={() => void sync()}
+                disabled={syncing}
+                aria-label="사용량 즉시 동기화"
+                className="workbench-touch grid size-8 shrink-0 place-items-center rounded-md transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none disabled:opacity-50"
+              >
+                <RefreshCwIcon aria-hidden="true" className={cn("size-3.5", syncing && "motion-safe:animate-spin")} />
+              </button>
+            }
+          />
+          <TooltipContent>
+            사용량 즉시 동기화 · 각 CLI 계정의 한도 API를 다시 읽습니다
+          </TooltipContent>
+        </Tooltip>
+      </div>
+    </section>
   );
 }

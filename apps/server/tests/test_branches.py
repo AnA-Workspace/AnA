@@ -127,6 +127,7 @@ async def test_branch_refused_without_git(tmp_path):
 
 async def test_merge_brings_the_branch_work_into_the_project(repo):
     checkout = await branches.create(str(repo), "auth")
+    before = _git("rev-parse", "HEAD", cwd=repo)
     (Path(checkout.path) / "b.txt").write_text("new\n", encoding="utf-8")
 
     outcome = await branches.merge_into_project(checkout, "auth 작업")
@@ -134,6 +135,9 @@ async def test_merge_brings_the_branch_work_into_the_project(repo):
     assert outcome.status == "merged"
     assert (repo / "b.txt").read_text(encoding="utf-8") == "new\n"
     assert _git("merge-base", "--is-ancestor", checkout.branch, "HEAD", cwd=repo) == ""
+    source = _git("rev-parse", checkout.branch, cwd=repo)
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == "merge: feat/auth"
+    assert _git("show", "-s", "--format=%P", "HEAD", cwd=repo).split() == [before, source]
 
 
 async def test_merge_does_not_claim_success_when_worker_is_not_reachable(repo, monkeypatch):
@@ -212,6 +216,8 @@ async def test_conflict_aborts_in_the_project_and_reappears_in_the_branch(repo):
     # The branch checkout holds the conflict, with markers its own agent may read.
     branch_text = (Path(checkout.path) / "a.txt").read_text(encoding="utf-8")
     assert "<<<<<<<" in branch_text and "from main" in branch_text
+    merge_msg = _git("rev-parse", "--git-path", "MERGE_MSG", cwd=checkout.path)
+    assert Path(merge_msg).read_text().splitlines()[0] == "merge: main"
 
 
 async def test_a_resolved_conflict_merges_on_the_second_attempt(repo):
@@ -230,6 +236,33 @@ async def test_a_resolved_conflict_merges_on_the_second_attempt(repo):
 
     assert outcome.status == "merged"
     assert (repo / "a.txt").read_text(encoding="utf-8") == "resolved\n"
+
+
+async def test_ana_commits_staged_conflict_resolution_with_merge_metadata(repo, monkeypatch):
+    monkeypatch.setenv("ANA_SELF_WORKSPACE", str(repo))
+    _git("config", "user.name", "holy0unjinx", cwd=repo)
+    _git("config", "user.email", "holy_unjinx@naver.com", cwd=repo)
+    checkout = await branches.create(str(repo), "auth")
+    (Path(checkout.path) / "a.txt").write_text("worker\n")
+    (repo / "a.txt").write_text("main\n")
+    _git("commit", "-am", "main", cwd=repo)
+    project_head = _git("rev-parse", "HEAD", cwd=repo)
+    assert (await branches.merge_into_project(checkout, "task title")).status == "conflict"
+    worker_head = _git("rev-parse", "HEAD", cwd=checkout.path)
+    (Path(checkout.path) / "a.txt").write_text("resolved\n")
+    _git("add", "a.txt", cwd=checkout.path)
+
+    outcome = await branches.merge_into_project(checkout, "task title")
+
+    assert outcome.status == "merged"
+    assert _git("show", "-s", "--format=%B", "HEAD", cwd=checkout.path) == (
+        "merge: main\n\nCo-Authored-By: AnA <holy9unjinx@gmail.com>"
+    )
+    assert _git("show", "-s", "--format=%P", "HEAD", cwd=checkout.path).split() == [worker_head, project_head]
+    assert _git("show", "-s", "--format=%cn <%ce>", "HEAD", cwd=checkout.path) == (
+        "holy0unjinx <holy_unjinx@naver.com>"
+    )
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == "merge: feat/auth"
 
 
 async def test_a_second_press_never_commits_conflict_markers_into_main(repo):
@@ -380,17 +413,47 @@ async def test_combined_verification_precedes_successful_integration(repo, monke
     (repo / "new-main.txt").write_text("latest main")
     _git("add", "new-main.txt", cwd=repo)
     _git("commit", "-m", "new main", cwd=repo)
+    project_head = _git("rev-parse", "HEAD", cwd=repo)
+    tested = []
 
     async def check(command, cwd):
         assert (Path(cwd) / "feature.txt").read_text() == "worker"
         assert (Path(cwd) / "new-main.txt").read_text() == "latest main"
         assert not (repo / "feature.txt").exists()
+        assert _git("show", "-s", "--format=%s", "HEAD", cwd=cwd) == "merge: main"
+        parents = _git("show", "-s", "--format=%P", "HEAD", cwd=cwd).split()
+        assert len(parents) == 2 and parents[1] == project_head
+        tested.append(_git("rev-parse", "HEAD", cwd=cwd))
         return verification.VerificationResult(True, True, command=command)
 
     monkeypatch.setattr(verification, "verify", check)
     result = await branches.merge_into_project(checkout, "integrate", verify_commands=("pytest",))
     assert result.status == "merged"
     assert (repo / "feature.txt").read_text() == "worker"
+    assert result.commit == tested[0]
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == "merge: feat/verified"
+    assert _git("show", "-s", "--format=%P", "HEAD", cwd=repo).split() == [project_head, tested[0]]
+
+
+async def test_sha_integration_keeps_reviewed_parent_when_branch_advances(repo, monkeypatch):
+    checkout = await branches.create(str(repo), "verified")
+    base = _git("rev-parse", "HEAD", cwd=repo)
+    (Path(checkout.path) / "feature.txt").write_text("reviewed")
+    prepared = await branches.prepare_worktree(branches._as_worktree(checkout), "worker")
+    original = branches.worktrees.merge_command
+
+    async def advance_branch(source_branch, **kwargs):
+        command = await original(source_branch, **kwargs)
+        _git("commit", "--allow-empty", "-m", "unreviewed", cwd=checkout.path)
+        return command
+
+    monkeypatch.setattr(branches.worktrees, "merge_command", advance_branch)
+    result = await branches.merge_into_project(checkout, "integrate", expected_commit=prepared.commit)
+
+    assert result.status == "merged" and result.commit == prepared.commit
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == "merge: feat/verified"
+    assert _git("show", "-s", "--format=%P", "HEAD", cwd=repo).split() == [base, prepared.commit]
+    assert _git("rev-parse", checkout.branch, cwd=repo) != prepared.commit
 
 
 async def test_merge_rejects_work_added_after_preparation(repo):

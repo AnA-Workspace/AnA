@@ -1328,7 +1328,9 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                             except branches.BranchError as exc:
                                 return startup_failure(exc)
                         code, output = await worktrees.git(
-                            *worktrees.IDENTITY, "merge", "--no-edit", branch_ref, cwd=cwd,
+                            *await worktrees.merge_command(dependency.get("branch") or "", cwd=cwd,
+                                                           source_commit=branch_ref),
+                            branch_ref, cwd=cwd,
                         )
                         if code:
                             await worktrees.git("merge", "--abort", cwd=cwd)

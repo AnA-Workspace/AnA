@@ -1035,3 +1035,66 @@ async def test_dependent_worker_sees_predecessor_commit(db_pool, tmp_path):
     assert len(started) == 2
     assert not (tmp_path / "upstream.txt").exists()
     assert not [f for f in frames if f["type"] == "subagent" and f["is_error"]]
+
+
+async def test_planned_prerequisite_merge_has_named_subject_and_pinned_parents_without_db(tmp_path, monkeypatch):
+    import subprocess
+    from apps.server.app import graph
+
+    def git(*args, cwd=tmp_path):
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "test")
+    git("config", "user.email", "test@localhost")
+    git("commit", "--allow-empty", "-m", "base")
+    rules = tmp_path / ".git" / "routing.yaml"
+    rules.write_text("lead:\n  - {agent: codex, model: test}\n")
+    monkeypatch.setenv("ANA_ROUTING_RULES", str(rules))
+    monkeypatch.setattr(graph, "get_workspace", AsyncMock(return_value=None))
+    monkeypatch.setattr(graph, "load_conversation_context", AsyncMock(return_value=graph.ConversationContext()))
+    monkeypatch.setattr(graph, "search_similar_turns", AsyncMock(return_value=[]))
+    monkeypatch.setattr(graph, "store_turn", AsyncMock(return_value=1))
+    lead = ScriptedAdapter([
+        '{"mode":"delegate","tasks":['
+        '{"id":"t1","title":"First","prompt":"write","branch":"feat/upstream"},'
+        '{"id":"t2","title":"Second","prompt":"read","branch":"feat/downstream","needs":["t1"]}]}',
+        DONE_JSON, "done",
+    ])
+    created = {}
+    prepared = {}
+
+    async def open_branch(title, branch_name, hint):
+        checkout = await branches.create(str(tmp_path), title.lower(), branch_name=branch_name)
+        if title == "Second":
+            git("commit", "--allow-empty", "-m", "consumer diverges", cwd=checkout.path)
+        created[title] = SimpleNamespace(id=title, **vars(checkout))
+        return created[title]
+
+    async def prepare(branch, title, record):
+        checkout = branches.BranchCheckout(branch.path, branch.branch, branch.base_branch, str(tmp_path))
+        outcome = await branches.prepare_worktree(branches._as_worktree(checkout), title)
+        prepared[title] = outcome.commit
+        return {"status": outcome.status, "commit": outcome.commit}
+
+    observed = []
+
+    def factory(agent, model, effort, scope, cwd):
+        path = Path(cwd) / "upstream.txt"
+        if not observed:
+            path.write_text("dependency output")
+        else:
+            assert path.read_text() == "dependency output"
+            assert git("show", "-s", "--format=%s", "HEAD", cwd=cwd) == "merge: feat/upstream"
+            parents = git("show", "-s", "--format=%P", "HEAD", cwd=cwd).split()
+            assert len(parents) == 2 and parents[1] == prepared["First"]
+        observed.append(cwd)
+        return ScriptedAdapter(["done"])
+
+    config = _config(None, lead, factory, "named-prerequisite")
+    config["configurable"].update(workspace_dir=str(tmp_path), create_task_branch=open_branch,
+                                  prepare_task_branch=prepare)
+    await _run(build_graph(InMemorySaver()), config)
+    assert len(observed) == 2
+    assert not (tmp_path / "upstream.txt").exists()
