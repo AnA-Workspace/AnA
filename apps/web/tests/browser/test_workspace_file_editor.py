@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-WEB = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3211")
+WEB = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3217")
 WORKSPACE = "file-editor-a"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jLmQAAAAASUVORK5CYII=")
 
@@ -84,7 +84,7 @@ def test_workspace_file_editor():
         dot = code_tab.locator('[data-slot="unsaved-dot"]')
 
         page.goto(f"{files}/example.ts")
-        expect(code.locator('[data-syntax="keyword"]')).to_have_text("const")
+        expect(code.locator('.syntax-keyword')).to_have_text("const")
         expect(page.get_by_role("button", name="미리보기", exact=True)).to_have_count(0)
         expect(save).to_be_disabled()
         code.fill(local)
