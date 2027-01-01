@@ -555,6 +555,17 @@ const PromptBar: React.FC<PromptBarProps> = ({
     });
   };
 
+  useEffect(() => {
+    const receive = (event: Event) => {
+      const { workspaceId, path } = (event as CustomEvent).detail;
+      if (workspaceId !== pathDropWorkspace || !isWorkspaceRelativePath(path)) return;
+      setAttachments(current => current.includes(path) ? current : [...current, path]);
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener('ana:attach-explorer-file', receive);
+    return () => window.removeEventListener('ana:attach-explorer-file', receive);
+  }, [pathDropWorkspace, inputRef]);
+
   const draggedPath = (e: DragEvent<HTMLDivElement>) =>
     pathDropWorkspace && e.dataTransfer.types.includes(fileDragType(pathDropWorkspace))
       ? activeFileDrag(pathDropWorkspace)

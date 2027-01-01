@@ -5,9 +5,12 @@ import Link from "next/link";
 import { useTheme } from "next-themes";
 import {
   ArchiveIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
   ChevronDownIcon,
   ClockIcon,
   GitBranchIcon,
+  GripVerticalIcon,
   LockIcon,
   MoonIcon,
   PlusIcon,
@@ -32,6 +35,13 @@ import { WorkspaceIcon } from "@/components/workspace-icon";
 import { WorkspaceCreateForm } from "@/components/workspace-create-form";
 import { WorkspaceEditor } from "@/components/workspace-editor";
 import { refreshWorkspaces, useWorkspaces } from "@/hooks/use-workspaces";
+import { useProjectOrder } from "@/hooks/use-project-order";
+import {
+  PROJECT_ORDER_MIME,
+  moveVisibleProject,
+  placeVisibleProject,
+  reconcileProjectOrder,
+} from "@/lib/project-order";
 import { publishWorkspaceChange } from "@/lib/workspace-changes";
 import { cn } from "@/lib/utils";
 import {
@@ -73,6 +83,11 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
   const [filter, setFilter] = useState("");
   const [archiveToggle, setArchiveToggle] = useState<{ projectId: string | undefined; open: boolean } | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const { order: savedOrder, save: saveProjectOrder } = useProjectOrder();
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropHint, setDropHint] = useState<{ id: string; after: boolean } | null>(null);
+  const [reorderingId, setReorderingId] = useState<string | null>(null);
+  const [orderNotice, setOrderNotice] = useState("");
 
   const editing = workspaces?.find((item) => item.id === editingId);
   const selected = workspaces?.find((item) => item.id === workspaceId);
@@ -112,12 +127,36 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
     return items.filter((item) => hit(item) || parents.has(item.id));
   })();
 
+  const topIds = (workspaces ?? [])
+    .filter((item) => !item.conversation_of && item.parent_id === null)
+    .map((item) => item.id);
+  const orderedIds = reconcileProjectOrder(savedOrder, topIds);
+  const rank = new Map(orderedIds.map((id, index) => [id, index]));
+  const bySavedOrder = (items: WorkspaceSummary[]) =>
+    [...items].sort((a, b) =>
+      (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+
   const projects = visible.filter((item) => item.parent_id === null);
-  const active = projects.filter((item) => !item.archived);
-  const archived = projects.filter((item) => item.archived);
+  const active = bySavedOrder(projects.filter((item) => !item.archived));
+  const archived = bySavedOrder(projects.filter((item) => item.archived));
   const archiveExpanded = archiveToggle && archiveToggle.projectId === projectId
     ? archiveToggle.open
     : archived.some((item) => item.id === projectId);
+
+  const groupFor = (id: string) => active.some((item) => item.id === id) ? active : archived;
+  const announceMove = (id: string, index: number, persisted: boolean) => {
+    const name = workspaces?.find((item) => item.id === id)?.name ?? "프로젝트";
+    setOrderNotice(`${name} ${index + 1}번째로 이동했습니다${persisted ? "" : ". 이 브라우저에 순서를 저장할 수 없습니다"}.`);
+  };
+  const commitOrder = (next: string[], id: string, index: number) =>
+    announceMove(id, index, saveProjectOrder(next));
+  const moveStep = (id: string, delta: number) => {
+    const slots = groupFor(id).map((item) => item.id);
+    const from = slots.indexOf(id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= slots.length) return;
+    commitOrder(moveVisibleProject(orderedIds, slots, id, to), id, to);
+  };
 
   const openAddedWorkspace = (workspace: Pick<WorkspaceSummary, "id" | "name" | "path" | "icon">) => {
     setAdding(false);
@@ -137,13 +176,101 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
     }
   };
 
-  const projectRows = (project: WorkspaceSummary) => {
+  const projectRows = (project: WorkspaceSummary, group: WorkspaceSummary[]) => {
     const branches = visible.filter((item) => item.parent_id === project.id);
     const showBranches = Boolean(filter.trim()) || (expanded[project.id] ?? project.id === projectId);
+    const index = group.findIndex((item) => item.id === project.id);
+    const reordering = reorderingId === project.id;
+    const dropPosition = dropHint?.id === project.id ? (dropHint.after ? "after" : "before") : undefined;
     return <SidebarMenu key={project.id}>
-      <SidebarMenuItem className="flex items-center">
+      <SidebarMenuItem
+        className={cn(
+          "flex items-center rounded-md",
+          reordering && "max-md:flex-wrap",
+          dragId === project.id && "opacity-50",
+          dropPosition === "before" && "shadow-[inset_0_2px_0_0_var(--color-sidebar-primary)]",
+          dropPosition === "after" && "shadow-[inset_0_-2px_0_0_var(--color-sidebar-primary)]",
+        )}
+        data-project-row={project.id}
+        data-project-group={project.archived ? "archived" : "active"}
+        data-dragging={dragId === project.id || undefined}
+        data-drag-over={dropPosition}
+        onDragOver={(event) => {
+          if (!dragId || dragId === project.id || !group.some((item) => item.id === dragId)) return;
+          if (!event.dataTransfer.types.includes(PROJECT_ORDER_MIME)) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          const after = event.clientY > rect.top + rect.height / 2;
+          event.preventDefault();
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = "move";
+          setDropHint((current) => current?.id === project.id && current.after === after
+            ? current : { id: project.id, after });
+        }}
+        onDragLeave={(event) => {
+          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+            setDropHint((current) => current?.id === project.id ? null : current);
+          }
+        }}
+        onDrop={(event) => {
+          const source = event.dataTransfer.getData(PROJECT_ORDER_MIME);
+          if (!dragId || source !== dragId || source === project.id) return;
+          const slots = group.map((item) => item.id);
+          if (!slots.includes(source)) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          const after = event.clientY > rect.top + rect.height / 2;
+          event.preventDefault();
+          event.stopPropagation();
+          const next = placeVisibleProject(orderedIds, slots, source, project.id, after);
+          const destination = next.filter((item) => slots.includes(item)).indexOf(source);
+          setDragId(null);
+          setDropHint(null);
+          if (destination >= 0 && destination !== slots.indexOf(source)) {
+            commitOrder(next, source, destination);
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || !reordering) return;
+          event.preventDefault();
+          event.stopPropagation();
+          event.currentTarget.querySelector<HTMLButtonElement>("[data-project-handle]")?.focus();
+          setReorderingId(null);
+        }}
+      >
         <div data-project-target data-active={!project.archived && current?.id === project.id}
-          className="group/project flex min-w-0 flex-1 items-center rounded-md hover:bg-sidebar-accent data-[active=true]:bg-sidebar-accent">
+          className={cn(
+            "group/project flex min-w-0 flex-1 items-center rounded-md hover:bg-sidebar-accent data-[active=true]:bg-sidebar-accent",
+            reordering && "max-md:basis-full",
+          )}>
+        {group.length > 1 && <button type="button" draggable
+          aria-label={`${project.name} 순서 변경`} aria-pressed={reordering}
+          aria-keyshortcuts="ArrowUp ArrowDown" title="끌거나 방향키로 순서 변경"
+          data-project-handle={project.id} data-reordering={reordering || undefined}
+          className="group/handle workbench-touch relative grid size-7 shrink-0 cursor-grab place-items-center rounded text-muted-foreground opacity-0 hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/project:opacity-100 group-focus-within/project:opacity-100 pointer-coarse:opacity-100 max-md:opacity-100 data-[reordering]:opacity-100 active:cursor-grabbing"
+          onClick={(event) => {
+            event.stopPropagation();
+            setReorderingId((current) => current === project.id ? null : project.id);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+              event.preventDefault();
+              event.stopPropagation();
+              moveStep(project.id, event.key === "ArrowUp" ? -1 : 1);
+            }
+          }}
+          onDragStart={(event) => {
+            event.stopPropagation();
+            setReorderingId(null);
+            setDragId(project.id);
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData(PROJECT_ORDER_MIME, project.id);
+          }}
+          onDragEnd={(event) => {
+            event.stopPropagation();
+            setDragId(null);
+            setDropHint(null);
+          }}>
+          <GripVerticalIcon aria-hidden="true" className="size-3.5" strokeWidth={1.5} />
+        </button>}
         <button type="button" aria-label={`${project.name} 브랜치`} aria-expanded={showBranches}
           className="group/disclosure workbench-touch relative grid size-7 shrink-0 place-items-center rounded text-muted-foreground hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setExpanded((value) => ({ ...value, [project.id]: !showBranches }))}>
@@ -164,9 +291,24 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
           <span className="truncate">{project.name}</span>
         </SidebarMenuButton>
         </div>
-        <SidebarMenuAction showOnHover aria-label={`${project.name} 설정`} title="프로젝트 설정" onClick={() => setEditingId(project.id)}>
-          <SettingsIcon strokeWidth={1.5} />
-        </SidebarMenuAction>
+        {reordering && group.length > 1 ? (
+          <div role="group" aria-label={`${project.name} 순서 변경`} className="flex shrink-0 items-center gap-0.5 pr-1 max-md:basis-full max-md:justify-end max-md:gap-2">
+            <button type="button" aria-label={`${project.name} 위로`} title="위로" aria-disabled={index <= 0}
+              onClick={(event) => { event.stopPropagation(); moveStep(project.id, -1); }}
+              className="workbench-touch grid size-7 place-items-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-disabled:opacity-40">
+              <ArrowUpIcon aria-hidden="true" className="size-3.5" strokeWidth={1.5} />
+            </button>
+            <button type="button" aria-label={`${project.name} 아래로`} title="아래로" aria-disabled={index >= group.length - 1}
+              onClick={(event) => { event.stopPropagation(); moveStep(project.id, 1); }}
+              className="workbench-touch grid size-7 place-items-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-disabled:opacity-40">
+              <ArrowDownIcon aria-hidden="true" className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+        ) : (
+          <SidebarMenuAction showOnHover aria-label={`${project.name} 설정`} title="프로젝트 설정" onClick={() => setEditingId(project.id)}>
+            <SettingsIcon strokeWidth={1.5} />
+          </SidebarMenuAction>
+        )}
       </SidebarMenuItem>
       {showBranches && branches.map((branch) => <SidebarMenuItem key={branch.id} className="ml-5 border-l border-sidebar-border pl-2 motion-safe:animate-[workbench-enter_150ms_ease-out]">
         <SidebarMenuButton isActive={current?.id === branch.id} aria-current={current?.id === branch.id ? "page" : undefined}
@@ -282,7 +424,7 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
               </p>
             ) : (
               <div className="flex flex-col gap-1">
-                {active.map(projectRows)}
+                {active.map((project) => projectRows(project, active))}
               </div>
             )}
 
@@ -313,7 +455,7 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
 
               {archiveExpanded && (
                 <div className="flex flex-col gap-1 pt-1">
-                  {archived.map(projectRows)}
+                  {archived.map((project) => projectRows(project, archived))}
                 </div>
               )}
             </SidebarGroupContent>
@@ -399,6 +541,7 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
         )}
       </DialogContent>
     </Dialog>
+    <div role="status" aria-live="polite" data-order-notice className="sr-only">{orderNotice}</div>
     </>
   );
 }

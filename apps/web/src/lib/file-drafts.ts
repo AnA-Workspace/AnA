@@ -11,11 +11,12 @@ type FileState = {
   disk: FileVersion | null;
   draft: Draft | null;
   saving: boolean;
+  mutating: boolean;
   conflict: boolean;
   error: string;
 };
 
-const empty: FileState = { disk: null, draft: null, saving: false, conflict: false, error: "" };
+const empty: FileState = { disk: null, draft: null, saving: false, mutating: false, conflict: false, error: "" };
 
 const storageKey = (href: string) => `ana:file-draft-v2:${href}`;
 
@@ -65,8 +66,15 @@ function createStore() {
     for (const notify of listeners.get(href) ?? []) notify();
   };
 
+  const mutations = new Set<string>();
   return {
     get,
+    reserve(href: string) {
+      const state = get(href);
+      if (state.draft || state.saving || mutations.has(href)) return null;
+      mutations.add(href); set(href, { mutating: true });
+      return () => { mutations.delete(href); set(href, { mutating: false }); };
+    },
     subscribe(href: string, notify: () => void) {
       const group = listeners.get(href) ?? new Set();
       listeners.set(href, group);
@@ -76,7 +84,7 @@ function createStore() {
         if (group.size) return;
         listeners.delete(href);
         const state = files.get(href);
-        if (!state?.draft && !state?.saving) files.delete(href);
+        if (!state?.draft && !state?.saving && !state?.mutating) files.delete(href);
       };
     },
     async load(href: string, workspaceId: string, path: string, discard = false) {
@@ -93,6 +101,7 @@ function createStore() {
       return true;
     },
     edit(href: string, content: string, reviewBase?: FileVersion) {
+      if (mutations.has(href)) return false;
       const { disk, draft, saving, conflict } = get(href);
       if (reviewBase && (saving || reviewBase !== disk)) return false;
       const version = reviewBase ?? draft ?? disk;
@@ -109,6 +118,7 @@ function createStore() {
       return true;
     },
     async save(href: string, workspaceId: string, path: string) {
+      if (mutations.has(href)) return false;
       const { draft, saving, conflict } = get(href);
       if (!draft || saving || conflict) return false;
       set(href, { saving: true, error: "" });
