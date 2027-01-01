@@ -1,9 +1,5 @@
 FROM python:3.13-slim
 
-COPY apps/server/install-code-server.sh /tmp/install-code-server.sh
-COPY apps/server/patch-code-server-storage.py /tmp/patch-code-server-storage.py
-COPY apps/server/editor-context-extension/ /tmp/editor-context-extension/
-
 # docker-cli (the client only — `docker.io` on Debian 13 ships the daemon and
 # not /usr/bin/docker). Used only when per-workspace containers are switched
 # on, but installing it here keeps that a runtime decision rather than an
@@ -11,10 +7,6 @@ COPY apps/server/editor-context-extension/ /tmp/editor-context-extension/
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git docker-cli unzip zip xz-utils chromium \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs build-essential pkg-config python3 \
-    # Standalone 4.100.0 bundles Node 20 and native modules, avoiding nested
-    # npm installs in code-server's postinstall. System Node stays for CLIs.
-    && sh /tmp/install-code-server.sh \
-    && rm -r /tmp/install-code-server.sh /tmp/patch-code-server-storage.py /tmp/editor-context-extension \
     # Tested fallback versions. The cli-updater service checks Codex and
     # OpenCode for new stable releases and switches the shared binaries only
     # after their required command-line flags pass a smoke check.
