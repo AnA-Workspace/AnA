@@ -27,6 +27,26 @@ scripts/e2e-stack.sh check
 
 ## 무엇을 확인하는가
 
+`test_shell_terminal.mjs` (HTTP·WebSocket 대역, 실제 Next 경로와 xterm)
+
+- 상단 탭과 바로가기가 한 줄에 있고, 제거된 도구·브랜치 추가·대화 생성 진입점이 없다.
+- 키보드로 하단 터미널을 열고 입력·출력·크기 변경을 확인한다. 접기와 작업 공간
+  전환은 연결·출력·초안을 보존하며 다른 공간의 터미널을 노출하지 않는다.
+- 입력 대기, Git 이력, 파일 검색, 분할 창 단축키와 과거 도구 URL·저장 탭을 확인한다.
+- 연결 거절·재연결, 320px·390px 배치와 라이트·다크 화면을 검사한다.
+- 결과 JSON과 화면은 실행 시각별 `apps/web/.next/shell-evidence/`에 남긴다.
+
+기존 `test_development_workspace.py`, `test_workspace_branches.py`의 삭제된 화면 검사는
+이 검사로 대체했다. 실행 중인 API·DB·셸에는 연결하지 않는다. 이미 설치된 Playwright와
+Chromium을 사용하며, 자동 설치나 스택 실행 명령은 포함하지 않는다.
+
+```bash
+ANA_E2E_WEB=http://127.0.0.1:3221 \
+ANA_TEST_CHROMIUM=/usr/bin/chromium \
+node apps/web/tests/browser/test_shell_terminal.mjs
+# playwright가 다른 경로에 설치되어 있으면 ANA_PLAYWRIGHT_MODULE에 모듈 경로 지정
+```
+
 `test_scroller_and_questions.py`
 
 - 대화를 열면 가장 최근 메시지에서 시작하고, 그동안 점프 버튼은 비활성이다.
@@ -159,3 +179,9 @@ ANA_E2E_WEB=http://127.0.0.1:3211 python3 apps/web/tests/browser/test_key_reveal
   작업 공간을 벗어난 경로는 추가되지 않는다.
 - 같은 드래그 형식을 흉내 낸 외부 드롭은 경로가 그럴듯해도 거부한다. 이 화면의
   탐색기에서 지금 끌고 있는 파일만 받으며, 취소하거나 놓은 뒤에는 받지 않는다.
+
+`test_editor_integration_removed.py` (HTTP·WebSocket 대역)
+
+- 외부 편집기 실행 버튼과 편집기 내용 첨부 UI가 없고 관련 API를 요청하지 않는다.
+- 파일을 편집하고 코드를 선택해도 대화 초안과 전송 내용은 바뀌지 않는다.
+  파일 끌기, 미저장 초안, Git 이력, 터미널 연결은 그대로 동작한다.

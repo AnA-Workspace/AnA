@@ -1,4 +1,4 @@
-"""Exercise syntax highlighting on real chat, file, and review routes with fixture API data."""
+"""Exercise syntax highlighting on real chat and file routes with fixture API data."""
 import json
 import os
 import re
@@ -10,7 +10,6 @@ WEB = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3217")
 SESSION = "syntax-fixture"
 SOURCE = '\tconst value = "<&>";  \r\n// second line\n\r\n'
 REPLY = 'Inline `const`\n\n```TS\n  const value = "<&>";  \n\n```\n\n```unknown\nconst value = 42;\n```\n\n```\nconst value = 43;\n```'
-PATCH = '@@ -1,4 +1,4 @@\n /* start\n- * old\n+ * new\n */\n const value = 12;\n'
 
 
 def test_syntax_highlighting():
@@ -43,14 +42,6 @@ def test_syntax_highlighting():
                 else:
                     fixture = {"notes.unknown": SOURCE, "Dockerfile": "FROM alpine:3\n", "long.ts": "const x = 123;\n" * 4000}
                     route.fulfill(json={"revision": revision, "content": fixture.get(filename, content)})
-            elif path.endswith("/development/changes"):
-                route.fulfill(json={"files": [{"path": "example.ts", "index": " ", "working": "M"}]})
-            elif path.endswith("/development/diff"):
-                route.fulfill(json={"patch": PATCH})
-            elif path.endswith("/development/remote"):
-                route.fulfill(json={"url": "", "upstream": "", "ahead": None, "behind": None})
-            elif path.endswith("/development"):
-                route.fulfill(json={"settings": {}, "activity": [], "tasks": [], "processes": []})
             else:
                 route.fulfill(json={"workspaces": []})
 
@@ -129,20 +120,9 @@ def test_syntax_highlighting():
         page.goto(f"{file_url}/Dockerfile")
         expect(page.get_by_role("textbox", name="Dockerfile 편집").locator(".syntax-keyword")).to_have_text("FROM")
 
-        page.goto(f"{WEB}/development/{SESSION}/changes")
-        diff = page.get_by_label("코드 diff")
-        rows = diff.locator(".review-diff-row")
-        for line, text, tone in [(2, "- * old", "comment"), (3, "+ * new", "comment"), (5, " const value = 12;", "keyword")]:
-            code = rows.nth(line).locator("code")
-            expect(code.locator(f'[data-syntax="{tone}"]')).to_be_visible()
-            assert code.text_content() == text
-        expect(rows.filter(has_text="- * old")).to_have_class(re.compile("bg-rose"))
-        expect(rows.filter(has_text="+ * new")).to_have_class(re.compile("bg-emerald"))
-        diff.get_by_role("button", name="변경 후 2줄에 메모").click()
-        expect(page.get_by_text("검토 메모 · 2줄")).to_be_visible()
         assert not errors, errors
 
 
 if __name__ == "__main__":
     test_syntax_highlighting()
-    print("PASS syntax colors, raw chat copy and selection, editor undo and CRLF save, fallback, and diff context")
+    print("PASS syntax colors, raw chat copy and selection, editor undo and CRLF save, and fallback")

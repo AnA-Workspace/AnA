@@ -103,6 +103,50 @@ async def git(
 _git = git
 
 
+async def _merge_metadata(
+    source_branch: str, *, cwd: str, source_commit: str = "",
+) -> tuple[tuple[str, ...], str]:
+    """Name the source without replacing a caller's pinned merge target.
+
+    Old prerequisite records sometimes contain only a SHA. A unique branch
+    at that SHA is evidence of its name; guessing among several is not.
+    """
+    if not source_branch and source_commit:
+        code, names = await git(
+            "for-each-ref", "--format=%(refname:strip=2)", "--points-at", source_commit,
+            "refs/heads/", cwd=cwd,
+        )
+        if code == 0 and len(names.splitlines()) == 1:
+            source_branch = names
+    code, _ = await git("check-ref-format", f"refs/heads/{source_branch}", cwd=cwd)
+    if not source_branch or code:
+        source_branch = "prerequisite"
+    message = f"merge: {source_branch}"
+    identity = IDENTITY
+
+    # Only ANA's registered self repository follows its owner's local
+    # identity. Worktrees share the common dir; nested unrelated repos do not.
+    self_path = os.environ.get("ANA_SELF_WORKSPACE", "").strip()
+    if self_path and Path(self_path).is_dir():
+        args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        code, common = await git(*args, cwd=cwd)
+        self_code, self_common = await git(*args, cwd=self_path)
+        if code == self_code == 0 and Path(common).resolve() == Path(self_common).resolve():
+            from packages.orchestrator.settings import DEFAULT_COMMIT_CO_AUTHOR
+
+            name_code, name = await git("config", "--local", "--get", "user.name", cwd=cwd)
+            email_code, email = await git("config", "--local", "--get", "user.email", cwd=cwd)
+            if name_code == email_code == 0 and name and email:
+                identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
+            message += f"\n\nCo-Authored-By: {DEFAULT_COMMIT_CO_AUTHOR}"
+    return identity, message
+
+
+async def merge_command(source_branch: str, *, cwd: str, source_commit: str = "") -> tuple[str, ...]:
+    identity, message = await _merge_metadata(source_branch, cwd=cwd, source_commit=source_commit)
+    return (*identity, "merge", "--no-edit", "--no-log", "-m", message)
+
+
 async def is_git_workspace(workspace: str) -> bool:
     code, output = await _git("rev-parse", "--is-inside-work-tree", cwd=workspace)
     return code == 0 and output.strip() == "true"
@@ -196,9 +240,23 @@ async def commit(worktree: Worktree, message: str) -> bool:
     code, output = await _git("status", "--porcelain", cwd=worktree.path)
     if code != 0 or not output.strip():
         return False
+    identity = IDENTITY
+    message = message[:200] or "ANA sub-agent"
+    merging, _ = await _git("rev-parse", "--verify", "--quiet", "MERGE_HEAD", cwd=worktree.path)
+    if merging == 0:
+        # A retry may finish ANA's merge after the agent staged its resolution.
+        # Preserve its source name rather than turning it into a task title.
+        code, merge_msg = await _git("rev-parse", "--git-path", "MERGE_MSG", cwd=worktree.path)
+        try:
+            path = Path(worktree.path) / merge_msg
+            subject = path.read_text(encoding="utf-8").splitlines()[0] if code == 0 else ""
+        except (OSError, UnicodeError, IndexError):
+            subject = ""
+        if subject.startswith("merge: "):
+            identity, message = await _merge_metadata(subject.removeprefix("merge: "), cwd=worktree.path)
     await _git("add", "-A", cwd=worktree.path)
     code, _ = await _git(
-        *IDENTITY, "commit", "-m", message[:200] or "ANA sub-agent", cwd=worktree.path
+        *identity, "commit", "-m", message, cwd=worktree.path
     )
     return code == 0
 
@@ -217,7 +275,7 @@ async def merge(worktree: Worktree, message: str, lock: Optional[asyncio.Lock] =
     lock = lock or asyncio.Lock()
     async with lock:  # merges are sequential: two at once race the index
         code, output = await _git(
-            *IDENTITY, "merge", "--no-edit", "--no-ff", worktree.branch,
+            *await merge_command(worktree.branch, cwd=worktree.workspace), "--no-ff", worktree.branch,
             cwd=worktree.workspace,
         )
         if code == 0:

@@ -430,40 +430,6 @@ export async function createWorkspace(name: string, path?: string, cloneUrl?: st
   return (await response.json()) as { id: string; name: string; path: string; icon: string; reused?: boolean };
 }
 
-/** An offline, editable suggestion for the git branch field, or null when the
- *  name cannot be turned into a faithful English one. */
-export async function fetchBranchNameSuggestion(name: string): Promise<string | null> {
-  const response = await fetch(`${apiBase()}/branch-name-suggestion?name=${encodeURIComponent(name)}`);
-  if (!response.ok) return null;
-  const body = (await response.json()) as { branch: string | null };
-  return body.branch;
-}
-
-/** A feature branch of `projectId`: its own checkout, lead agent and
- *  conversation. The server decides the folder, so there is no path to pass. */
-export async function createBranch(
-  projectId: string,
-  name: string,
-  /** The git branch ("feat/abc"). Omitted, the server derives one from the
-   *  name only when that is faithful; otherwise it refuses and asks for one. */
-  branch?: string,
-  startRef?: string,
-): Promise<WorkspaceSummary> {
-  const response = await fetch(
-    `${apiBase()}/workspaces/${encodeURIComponent(projectId)}/branches`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, branch: branch?.trim() || null, start_ref: startRef?.trim() ?? "" }),
-    }
-  );
-  if (!response.ok) {
-    const detail = await response.json().then((body) => body?.detail).catch(() => null);
-    throw new Error(detail ?? `branch create failed: ${response.status}`);
-  }
-  return (await response.json()) as WorkspaceSummary;
-}
-
 /** Merges the branch into its project.
  *
  *  Never throws on a refusal — every outcome but a server fault comes back as
@@ -488,18 +454,6 @@ export async function mergeBranch(
     throw new Error(detail ?? `merge failed: ${response.status}`);
   }
   return (await response.json()) as MergeResult;
-}
-
-/** Whether this workspace can host branches, and the reason when it cannot —
- *  so the button is disabled *and* says why. */
-export async function fetchBranchCapability(
-  workspaceId: string
-): Promise<{ can_branch: boolean; reason: string }> {
-  const response = await fetch(
-    `${apiBase()}/workspaces/${encodeURIComponent(workspaceId)}/branch-capability`
-  );
-  if (!response.ok) return { can_branch: false, reason: "" };
-  return (await response.json()) as { can_branch: boolean; reason: string };
 }
 
 export async function forgetWorkspace(id: string, force = false): Promise<void> {

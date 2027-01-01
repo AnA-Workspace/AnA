@@ -232,7 +232,7 @@ def _safe_path(path: str) -> bool:
 
 def _sensitive(path: str) -> bool:
     return any(
-        part.startswith((".env", ".ana-restore-", "id_rsa", "id_ed25519", "secret", "credential"))
+        part.startswith((".env", ".ana-restore-", ".ana-upload-", "id_rsa", "id_ed25519", "secret", "credential"))
         or part in {".ana", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".pypirc", ".pgpass"}
         or part.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".sqlite", ".sqlite3"))
         for part in path.lower().split("/")
