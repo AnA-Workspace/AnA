@@ -82,7 +82,10 @@ async def recent_tasks(pool, workspace_id: str) -> list[dict]:
         )).fetchall()
     records = {}
     for client_id, state, updated, thread_id in rows:
-        records.setdefault((thread_id, state["id"]), {
+        task_id = state["id"]
+        # Routed assignments have one coordinator identity; plan IDs are local to a prompt.
+        key = (thread_id, task_id, None if task_id.startswith("native:routed:") else client_id)
+        records.setdefault(key, {
             **state, "client_id": client_id, "updated_at": updated.isoformat(), "thread_id": thread_id,
         })
     # Questions, revision controls, recovery and integration update the
@@ -91,7 +94,7 @@ async def recent_tasks(pool, workspace_id: str) -> list[dict]:
     for thread_id, project in projects:
         for task in project.get("tasks", {}).values():
             ident = f"native:routed:{task['id']}"
-            key = (thread_id, ident)
+            key = (thread_id, ident, None)
             if key not in records and task["status"] not in ("queued", "running", "waiting"):
                 continue
             previous = records.get(key, {})

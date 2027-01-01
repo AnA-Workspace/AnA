@@ -135,16 +135,36 @@ def fake_pool(*rows):
     return pool, execute
 
 
+async def test_recent_tasks_preserves_reused_plan_ids_by_prompt():
+    stamp = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    rows = [
+        ("prompt-two", {"id": "verify", "title": "Again", "status": "running"}, stamp, "project"),
+        ("prompt-one", {"id": "verify", "title": "Test", "status": "done",
+                        "merge": {"status": "empty"}}, stamp, "project"),
+    ]
+    pool, _ = fake_pool(rows, [])
+
+    result = await recent_tasks(pool, "project")
+
+    assert result == [
+        {**state, "client_id": client, "thread_id": thread, "updated_at": updated.isoformat()}
+        for client, state, updated, thread in rows
+    ]
+
+
 async def test_durable_overlay_restores_input_revision_and_branchless_integration():
     stamp = datetime(2026, 12, 30, tzinfo=timezone.utc)
-    rows = [("origin", {"id": "native:routed:one", "status": "running", "title": "Review"}, stamp, "project")]
+    rows = [
+        ("origin", {"id": "native:routed:one", "status": "running", "title": "Review"}, stamp, "project"),
+        ("earlier", {"id": "native:routed:one", "status": "queued", "title": "Review"}, stamp, "project"),
+    ]
     state = {"tasks": {"one": {
         "id": "one", "title": "Review", "status": "integrated", "read_only": True, "revision": 2,
         "progress": {"phase": "integrated", "sequence": 8, "attempt": 1}, "prompt": "private prompt", "output": "private output",
     }, "queued": {"id": "queued", "title": "Queued", "status": "waiting", "revision": 1}}}
     pool, _ = fake_pool(rows, [("project", state)])
     result = await recent_tasks(pool, "project")
-    review = next(task for task in result if task["id"] == "native:routed:one")
+    review, = [task for task in result if task["id"] == "native:routed:one"]
     assert review["read_only"] and review["status"] == "integrated" and review["revision"] == 2
     assert review["client_id"] == "origin" and review["progress"]["sequence"] == 8
     assert "private" not in json.dumps(result)
