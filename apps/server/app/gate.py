@@ -907,17 +907,20 @@ async def gate_tool_call(
             ),
         )
 
+    native_enabled = native_subagents_allowed()
     if (
         body.tool_name.lower() in NATIVE_DELEGATION_TOOLS
-        and (worker is not None or not native_subagents_allowed())
+        and (not native_enabled or worker is not None)
     ):
-        # The explicit off switch applies to every role.
-        await _audit(DENY, "delegation", "native sub-agent tooling is disabled")
+        # The global switch takes precedence over routed worker policy.
+        if not native_enabled:
+            reason = "This CLI's own sub-agent tooling is disabled by ANA_NATIVE_SUBAGENTS=off."
+        else:
+            reason = "Native sub-agent tooling is disabled for this run; use an explicitly granted subdelegate tool."
+        await _audit(DENY, "delegation", reason)
         return GateDecision(
             decision=DENY,
-            # English, like every other text ANA writes for an agent to read:
-            # the words the *user* sees are the card's Korean description.
-            reason="Native sub-agent tooling is disabled for this run; use an explicitly granted subdelegate tool.",
+            reason=reason,
             rule_id="native-subagents-disabled",
             category="delegation",
         )

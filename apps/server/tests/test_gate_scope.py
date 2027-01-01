@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from apps.server.app.main import app
 from packages.governance.audit import run_audit_migrations
 from packages.governance.session import GateRegistry
+from packages.governance.subagent_scope import Scope
 
 
 @pytest_asyncio.fixture
@@ -165,6 +166,22 @@ def test_a_sub_agent_cannot_spawn_when_disabled(client, tmp_path, monkeypatch):
     )
 
     assert response.json()["rule_id"] == "native-subagents-disabled"
+
+
+@pytest.mark.parametrize("setting, reason", [
+    ("on", "explicitly granted subdelegate tool"),
+    ("off", "ANA_NATIVE_SUBAGENTS=off"),
+])
+def test_a_routed_worker_cannot_spawn_native_agents(client, tmp_path, monkeypatch, setting, reason):
+    monkeypatch.setenv("ANA_NATIVE_SUBAGENTS", setting)
+    session = _register(client, "native-routed", str(tmp_path))
+    worker = client.app.state.gate_registry.register_worker(session, "routed-1", str(tmp_path), Scope())
+
+    body = _call(client, worker.token, "Task", {"prompt": "Delegate this"}, role="lead").json()
+
+    assert body["decision"] == "deny"
+    assert body["rule_id"] == "native-subagents-disabled"
+    assert reason in body["reason"]
 
 
 def test_native_subagents_are_available_by_default(client, tmp_path, monkeypatch):
