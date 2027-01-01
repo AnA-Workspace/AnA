@@ -80,6 +80,18 @@ def open_page(browser, width, height, scheme="light", broken_storage=False):
         elif path.endswith("/models"):
             route.fulfill(json={"agents": ["codex"], "tiers": ["Medium"],
                                 "lead": [{"tier": "Medium", "agent": "codex"}]})
+        elif path.endswith("/routing"):
+            route.fulfill(json={
+                "lead": [{"agent": "codex", "tier": "Medium", "model": "", "effort": "",
+                          "window": "", "utilization": None}],
+                "workers": {}, "tiers": ["Medium"], "agents": ["codex"],
+                "efforts": {}, "windows": [],
+            })
+        elif path.endswith("/settings"):
+            route.fulfill(json={"routing": "", "system_prompt": "", "auth_mode": "pro",
+                                "auth_modes": ["pro", "api"], "governance_mode": "normal",
+                                "governance_modes": ["normal", "yolo"], "agents": ["codex"],
+                                "disabled_agents": []})
         elif path.endswith("/files"):
             route.fulfill(json={"entries": [], "git": False, "branch": None,
                                 "summary": {"staged": 0, "modified": 0, "untracked": 0, "conflicts": 0}})
@@ -221,6 +233,8 @@ def test_desktop_drag_keyboard_archive_and_reload():
         expect(page).to_have_url(re.compile(r"/Alpha$"))
         page.get_by_role("link", name="설정").click()
         expect(page).to_have_url(re.compile(r"/settings$"))
+        routing = page.get_by_role("group", name="라우팅 단계 선택")
+        expect(routing.get_by_role("button", name=re.compile(r"^Medium"))).to_be_visible()
         assert state["errors"] == [], state["errors"]
         page.context.close()
         print("PASS desktop drag feedback, persistence, keyboard controls, archive separation, branches and navigation")
