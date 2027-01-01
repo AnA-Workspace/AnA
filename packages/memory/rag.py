@@ -55,8 +55,13 @@ async def thread_history(
     (CLI sessions + LangGraph checkpoints); this is what lets the *screen*
     survive it too.
 
-    Newest `limit` rows are selected and then reversed, so a long thread
-    shows its most recent turns rather than its first ones.
+    Retired branch turns are retained under their parent's thread_id for
+    memory and auditing, but are not part of the parent's transcript. Exclude
+    them before selecting the newest `limit` rows so they cannot crowd out
+    visible turns or create empty pages. Usage totals still include them.
+
+    Newest `limit` visible rows are selected and then reversed, so a long
+    thread shows its most recent turns rather than its first ones.
 
     `before_id` pages backwards: the newest turn older than that id, which is
     how "이전 대화 더 보기" asks for the page above the one on screen. A
@@ -68,6 +73,7 @@ async def thread_history(
             SELECT prompt, response, agent, cost_usd, created_at, meta, id
             FROM turns
             WHERE thread_id = %s AND (%s::bigint IS NULL OR id < %s::bigint)
+              AND meta->>'delegated_branch' IS NULL
             ORDER BY created_at DESC, id DESC
             LIMIT %s
             """,
@@ -92,13 +98,15 @@ async def thread_turn(
     pool: AsyncConnectionPool, *, thread_id: str, turn_id: int
 ) -> Optional[dict]:
     """One turn, whole. What the transcript asks for when someone opens a tool
-    call the history payload only carried a label for."""
+    call the history payload only carried a label for. Retired branch turns
+    are excluded just as they are from the paginated transcript."""
     async with pool.connection() as conn:
         cur = await conn.execute(
             """
             SELECT prompt, response, agent, cost_usd, created_at, meta, id
             FROM turns
             WHERE thread_id = %s AND id = %s
+              AND meta->>'delegated_branch' IS NULL
             """,
             (thread_id, turn_id),
         )
