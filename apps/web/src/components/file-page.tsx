@@ -29,7 +29,7 @@ function readError(cause: unknown) {
 
 export default function FilePage({ sessionId, path }: { sessionId: string; path: string }) {
   const href = fileHref(sessionId, path);
-  const { disk, draft, saving, conflict, error } = useFileState(href);
+  const { disk, draft, saving, mutating, conflict, error } = useFileState(href);
   const { open } = useTabs();
   const markdown = /\.mdx?$/i.test(path);
   const image = /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(path);
@@ -133,7 +133,8 @@ export default function FilePage({ sessionId, path }: { sessionId: string; path:
 
   return (
     <PageShell title={name} fill>
-      <div className="flex min-h-0 flex-1 flex-col">
+      {mutating && <p role="status" className="px-4 py-2 text-sm">파일 경로를 변경하는 중입니다. 잠시 기다려 주세요.</p>}
+      <div inert={mutating} className="flex min-h-0 flex-1 flex-col">
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2">
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground" title={path}>{path}</span>
           {draft && <span className="text-xs text-muted-foreground">미저장</span>}
