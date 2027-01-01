@@ -401,7 +401,11 @@ async def run_routed_task(
                 if not commit:
                     continue  # Older successful records may have no changes or commit.
                 await checkout()
-                code, output = await worktrees.git(*worktrees.IDENTITY, "merge", "--no-edit", commit, cwd=branch.path)
+                code, output = await worktrees.git(
+                    *await worktrees.merge_command(dependency.get("branch") or "", cwd=branch.path,
+                                                   source_commit=commit),
+                    commit, cwd=branch.path,
+                )
                 if code:
                     await worktrees.git("merge", "--abort", cwd=branch.path)
                     raise branches.BranchError(f"선행 작업 병합 실패: {output[-2000:]}")
