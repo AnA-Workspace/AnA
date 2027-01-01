@@ -42,12 +42,101 @@ async def test_each_worker_gets_its_own_checkout(repo):
 
 async def test_work_merges_back_into_the_workspace(repo):
     tree = await worktrees.create(str(repo), "t1", thread_id="th")
+    before = _git("rev-parse", "HEAD", cwd=repo)
     (Path(tree.path) / "b.txt").write_text("new file\n", encoding="utf-8")
 
     result = await worktrees.merge(tree, "add b")
 
     assert result.merged and not result.empty
     assert (repo / "b.txt").read_text(encoding="utf-8") == "new file\n"
+    worker = _git("rev-parse", tree.branch, cwd=repo)
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == f"merge: {tree.branch}"
+    assert _git("show", "-s", "--format=%P", "HEAD", cwd=repo).split() == [before, worker]
+    assert _git("show", "-s", "--format=%cn <%ce>", "HEAD", cwd=repo) == "AnA <holy9unjinx@gmail.com>"
+
+
+async def test_self_repository_merge_uses_local_identity_and_one_final_trailer(repo, monkeypatch):
+    monkeypatch.setenv("ANA_SELF_WORKSPACE", str(repo))
+    _git("config", "user.name", "holy0unjinx", cwd=repo)
+    _git("config", "user.email", "holy_unjinx@naver.com", cwd=repo)
+    _git("config", "merge.log", "true", cwd=repo)
+    tree = await worktrees.create(str(repo), "t1")
+    (Path(tree.path) / "new.txt").write_text("new")
+
+    result = await worktrees.merge(tree, "work\n\nCo-authored-by: Cursor <cursoragent@cursor.com>")
+
+    assert result.merged
+    expected = f"merge: {tree.branch}\n\nCo-Authored-By: AnA <holy9unjinx@gmail.com>"
+    assert _git("show", "-s", "--format=%B", "HEAD", cwd=repo) == expected
+    assert _git("show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD", cwd=repo) == (
+        "holy0unjinx <holy_unjinx@naver.com>|holy0unjinx <holy_unjinx@naver.com>"
+    )
+
+
+async def test_self_identity_applies_inside_its_worktree_but_not_another_repository(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("ANA_SELF_WORKSPACE", str(repo))
+    tree = await worktrees.create(str(repo), "t1")
+    command = await worktrees.merge_command("main", cwd=tree.path)
+    assert "user.name=test" in command
+    assert command[-1] == "merge: main\n\nCo-Authored-By: AnA <holy9unjinx@gmail.com>"
+
+    nested = repo / "other-repo"
+    nested.mkdir()
+    _git("init", "-b", "main", cwd=nested)
+    _git("config", "user.name", "other", cwd=nested)
+    _git("config", "user.email", "other@localhost", cwd=nested)
+    command = await worktrees.merge_command("feat/other", cwd=str(nested))
+    assert command[:4] == worktrees.IDENTITY
+    assert command[-1] == "merge: feat/other"
+
+
+@pytest.mark.parametrize("branch_count", [0, 1, 2])
+async def test_sha_only_prerequisite_names_only_a_unique_matching_branch(repo, branch_count):
+    base = _git("rev-parse", "HEAD", cwd=repo)
+    _git("switch", "-c", "feat/source", cwd=repo)
+    _git("commit", "--allow-empty", "-m", "source", cwd=repo)
+    source = _git("rev-parse", "HEAD", cwd=repo)
+    _git("switch", "main", cwd=repo)
+    if branch_count == 0:
+        _git("branch", "-D", "feat/source", cwd=repo)
+    elif branch_count == 2:
+        _git("branch", "feat/alias", source, cwd=repo)
+    command = await worktrees.merge_command("", cwd=str(repo), source_commit=source)
+    code, output = await worktrees.git(*command, "--no-ff", source, cwd=str(repo))
+
+    assert code == 0, output
+    expected = "feat/source" if branch_count == 1 else "prerequisite"
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == f"merge: {expected}"
+    assert _git("show", "-s", "--format=%P", "HEAD", cwd=repo).split() == [base, source]
+
+
+async def test_merge_message_does_not_change_fast_forward_behavior(repo):
+    _git("switch", "-c", "feat/source", cwd=repo)
+    _git("commit", "--allow-empty", "-m", "keep original subject", cwd=repo)
+    source = _git("rev-parse", "HEAD", cwd=repo)
+    _git("switch", "main", cwd=repo)
+    command = await worktrees.merge_command("feat/source", cwd=str(repo))
+    code, output = await worktrees.git(*command, source, cwd=str(repo))
+    assert code == 0, output
+    assert _git("rev-parse", "HEAD", cwd=repo) == source
+    assert _git("show", "-s", "--format=%s", "HEAD", cwd=repo) == "keep original subject"
+
+
+async def test_merge_message_preserves_ff_only_refusal_on_divergence(repo):
+    _git("switch", "-c", "feat/source", cwd=repo)
+    _git("commit", "--allow-empty", "-m", "source", cwd=repo)
+    source = _git("rev-parse", "HEAD", cwd=repo)
+    _git("switch", "main", cwd=repo)
+    _git("commit", "--allow-empty", "-m", "main diverges", cwd=repo)
+    before = _git("rev-parse", "HEAD", cwd=repo)
+    command = await worktrees.merge_command("feat/source", cwd=str(repo))
+
+    code, _ = await worktrees.git(*command, "--ff-only", source, cwd=str(repo))
+
+    assert code != 0
+    assert _git("rev-parse", "HEAD", cwd=repo) == before
+    assert _git("status", "--porcelain", cwd=repo) == ""
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
 
 
 async def test_a_worker_that_changed_nothing_merges_nothing(repo):

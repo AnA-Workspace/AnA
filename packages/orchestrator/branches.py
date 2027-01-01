@@ -447,7 +447,8 @@ async def merge_into_project(
                 if code:
                     return MergeOutcome(status="failed", detail=project_head)
                 code, output = await worktrees.git(
-                    *worktrees.IDENTITY, "merge", "--no-edit", project_head.strip(), cwd=checkout.path,
+                    *await worktrees.merge_command(checkout.base_branch, cwd=checkout.path),
+                    project_head.strip(), cwd=checkout.path,
                 )
                 if code:
                     conflicts = await conflicted_paths(checkout.path)
@@ -473,7 +474,7 @@ async def merge_into_project(
             if await worktrees.current_branch(checkout.project) != checkout.base_branch:
                 return MergeOutcome(status="moved", detail="병합 전에 프로젝트 체크아웃이 변경되었습니다.")
             code, output = await worktrees.git(
-                *worktrees.IDENTITY, "merge", "--no-edit", "--no-ff", commit,
+                *await worktrees.merge_command(checkout.branch, cwd=checkout.project), "--no-ff", commit,
                 cwd=checkout.project,
             )
             if code == 0:
@@ -566,7 +567,7 @@ async def _reproduce_conflict_in_branch(checkout: BranchCheckout) -> tuple[str, 
     )
     if code != 0:
         await worktrees.git(
-            *worktrees.IDENTITY, "merge", "--no-edit", checkout.base_branch,
+            *await worktrees.merge_command(checkout.base_branch, cwd=checkout.path), checkout.base_branch,
             cwd=checkout.path,
         )
     return await conflicted_paths(checkout.path)
