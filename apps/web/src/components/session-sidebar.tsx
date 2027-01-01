@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 import Link from "next/link";
 import { useTheme } from "next-themes";
 import {
@@ -27,6 +27,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Skeleton } from "@/components/ui/skeleton";
 import { Logo } from "@/components/logo";
 import { useTabs } from "@/components/tabs";
+import { UsageBar } from "@/components/usage-bar";
 import { WorkspaceIcon } from "@/components/workspace-icon";
 import { WorkspaceCreateForm } from "@/components/workspace-create-form";
 import { WorkspaceEditor } from "@/components/workspace-editor";
@@ -61,7 +62,7 @@ const FILTER_THRESHOLD = 7;
  *  A project can hold feature branches, which are workspaces with a parent:
  *  their own checkout, their own lead agent, their own conversation. They are
  *  selected beneath their project. The project row opens its conversation. */
-export function SessionSidebar() {
+export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageBar> }) {
   const { activeHref, workspaceId, switchWorkspace, open: openTab, close: closeTab } = useTabs();
   const { setOpenMobile } = useSidebar();
   const { workspaces, loadError } = useWorkspaces();
@@ -353,6 +354,7 @@ export function SessionSidebar() {
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
+        {usage && <UsageBar {...usage} />}
       </SidebarFooter>
     </Sidebar>
 

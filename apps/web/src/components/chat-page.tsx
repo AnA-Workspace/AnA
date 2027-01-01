@@ -24,13 +24,14 @@ import { publishWorkspaceChange } from "@/lib/workspace-changes";
 import { publishLiveAgents } from "@/lib/agent-live";
 import { PageShell } from "@/components/page-shell";
 import { TurnStatusLine } from "@/components/turn-status";
-import { Badge } from "@/components/ui/badge";
+import { Badge, badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { clockTime, duration, timeExact } from "@/lib/format";
 import { notify } from "@/lib/notify";
+import { cn } from "@/lib/utils";
 import { Composer, type ComposerHandle } from "@/components/composer";
 import { ReplyQuoteAction } from "@/components/reply-quote-action";
 import { MessageCheckpointAction } from "@/components/message-checkpoint-action";
@@ -253,6 +254,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
     align();
     return () => resize.disconnect();
   }, []);
+  const routeModel = route && (models[route.agent] ?? AGENT_LABELS[route.agent as Agent] ?? route.agent);
   const lastPromptAt = messages.findLast((message) => message.role === "user")?.at;
   useEffect(() => {
     const startedAt = lastPromptAt;
@@ -358,36 +360,12 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
         totalTokens: usage.totalTokens,
         failingAgents,
       }}
-      // Beside the tabs rather than under the page: what a tab cannot say —
-      // whether the socket is up, and which CLI the ladder picked.
-      barActions={
-          <>
-            {/* Silence while the socket is up: a badge that is always green
-                says nothing. Only the broken state is worth a word, and it
-                is a word rather than a badge -- the composer is disabled
-                anyway. */}
-            {!connected && (
-              <span className="shrink-0 text-xs text-destructive">연결 끊김</span>
-            )}
-
-            {route && (
-              // Which CLI the ladder picked, and why. Hidden below md: at
-              // that width the tabs matter more than the explanation.
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Badge variant="outline" className="hidden max-w-56 md:inline-flex">
-                      <span className="truncate">
-                        {models[route.agent] ?? AGENT_LABELS[route.agent as Agent] ?? route.agent}
-                      </span>
-                    </Badge>
-                  }
-                />
-                <TooltipContent>자동 선택: {route.reason}</TooltipContent>
-              </Tooltip>
-            )}
-          </>
-      }
+      // Silence while the socket is up: a badge that is always green says
+      // nothing. Only the broken state is worth a word, and it is a word
+      // rather than a badge -- the composer is disabled anyway.
+      barActions={!connected && (
+        <span className="shrink-0 text-xs text-destructive">연결 끊김</span>
+      )}
     >
       <div ref={conversationLayout} className="conversation-layout relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* A phone shows one screen at a time, and the one thing that cannot
@@ -729,6 +707,24 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
           connected={connected}
           placeholder="무엇을 해야 하는지 적으세요. Enter로 전송"
         />
+        {/* Which CLI the ladder picked, and why. The row takes over the
+            composer's bottom padding and keeps its height without a route:
+            every prompt clears the route, and the composer must not jump. */}
+        <div className="conversation-column -mt-[max(0.875rem,env(safe-area-inset-bottom))] shrink-0 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+          <div className="flex h-6 items-center justify-end">
+            {route && (
+              <Tooltip>
+                <TooltipTrigger
+                  aria-label={`현재 모델 ${routeModel} · 자동 선택: ${route.reason}`}
+                  className={cn(badgeVariants({ variant: "outline" }), "h-6 max-w-56 min-w-0 shrink")}
+                >
+                  <span className="truncate">{routeModel}</span>
+                </TooltipTrigger>
+                <TooltipContent align="end">자동 선택: {route.reason}</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        </div>
         <ReplyQuoteAction key={`quote-${sessionId}`} viewportRef={conversationViewport} sessionId={sessionId}
           onQuote={(text) => composerRef.current?.quoteReply(text)} />
 
