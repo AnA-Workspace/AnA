@@ -359,6 +359,7 @@ type TabsValue = {
   open: (href: string, info?: TabInfo) => void;
   switchWorkspace: (id: string, info?: TabInfo) => void;
   conversationFor: (workspaceId: string) => string;
+  changeFile: (href: string, destination?: string) => void;
   /** A worker opens to the right, reuses that pane, then uses the source pane
    * once the layout has more than two panes. */
   openSubagent: (href: string, info?: TabInfo, sourcePaneId?: string) => void;
@@ -491,6 +492,30 @@ export function TabsProvider({ children }: { children: ReactNode }) {
     },
     [navigate]
   );
+
+  const changeFile = useCallback((href: string, destination?: string) => {
+    const remap = (current: TabLayout): TabLayout => {
+      let next = current.layout;
+      for (const pane of leaves(current.layout)) {
+        if (destination) next = mapNode(next, pane.id, node => ({ ...(node as Leaf),
+          tabs: [...new Set((node as Leaf).tabs.map(tab => tab === href ? destination : tab))],
+          active: (node as Leaf).active === href ? destination : (node as Leaf).active }));
+        else if (pane.tabs.includes(href)) next = closeTabIn(next, pane.id, href) ?? leaf(START_HREF);
+      }
+      return { ...current, layout: next,
+        focused: findLeaf(next, current.focused) ? current.focused : leaves(next)[0].id,
+        lastHref: current.lastHref === href ? destination : current.lastHref,
+        tabs: current.tabs.filter(tab => tab.href !== destination).flatMap(tab => tab.href !== href ? [tab]
+          : destination ? [{ ...tab, href: destination, title: titleFor(destination), detail: undefined }] : []) };
+    };
+    for (const [key, saved] of workspaceLayouts) workspaceLayouts.set(key, remap(saved));
+    if (scopeFor(href) !== scope) { save(); return; }
+    const next = remap({ tabs, layout, focused });
+    tabs = next.tabs;
+    commit(next.layout, next.focused);
+    const active = findLeaf(layout, focused)?.active;
+    if (active && active !== pathname) navigate(active);
+  }, [navigate, pathname]);
 
   const close = useCallback(
     (href: string, paneId?: string) => {
@@ -663,6 +688,7 @@ export function TabsProvider({ children }: { children: ReactNode }) {
       open,
       switchWorkspace,
       conversationFor,
+      changeFile,
       openSubagent,
       openHere,
       close,
@@ -675,7 +701,7 @@ export function TabsProvider({ children }: { children: ReactNode }) {
       focusPane,
       resizePane,
     }),
-    [openTabs, pathname, workspaceId, open, switchWorkspace, openSubagent, openHere, close, selectTab, setTitle, describeWorkspaces,
+    [changeFile, openTabs, pathname, workspaceId, open, switchWorkspace, openSubagent, openHere, close, selectTab, setTitle, describeWorkspaces,
      panes, focusedPane, dropTab, focusPane, resizePane]
   );
 

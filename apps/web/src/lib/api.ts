@@ -395,6 +395,20 @@ export async function fetchWorkspaceFiles(workspaceId: string, path = "", signal
   );
 }
 
+export function uploadWorkspaceFile(workspaceId: string, path: string, file: Blob, signal?: AbortSignal) {
+  return api<{ path: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/files/upload?path=${encodeURIComponent(path)}`,
+    { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file, signal });
+}
+
+export function moveWorkspaceFile(workspaceId: string, path: string, destination: string) {
+  return api<{ path: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/files/move`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, destination }) });
+}
+
+export function deleteWorkspaceFile(workspaceId: string, path: string) {
+  return api<{ path: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/files/entry?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+}
+
 export async function readWorkspaceFile(workspaceId: string, path: string) {
   return api<{ content: string; revision: string }>(
     `/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(path)}`,
