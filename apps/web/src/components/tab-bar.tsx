@@ -54,12 +54,15 @@ function iconFor(tab: Tab) {
 export function TabStrip({
   pane,
   leading,
+  trailing,
   actions,
   className,
 }: {
   pane: Leaf;
   /** Shown before the tabs. The sidebar trigger, in the leftmost strip. */
   leading?: ReactNode;
+  /** The window's own controls, in the top right strip. */
+  trailing?: ReactNode;
   /** Small status that belongs beside the tabs: whether the socket is up,
    *  which CLI answered. Not buttons. */
   actions?: ReactNode;
@@ -101,14 +104,14 @@ export function TabStrip({
       data-slot="tab-strip"
       data-pane={pane.id}
       className={cn(
-        "flex h-9 shrink-0 items-stretch border-b border-border bg-muted/40 pr-2",
+        "workspace-header flex shrink-0 items-stretch border-b border-border bg-muted/40 pr-1 sm:pr-2",
         className
       )}
     >
       {leading ? (
-        <div className="flex shrink-0 items-center gap-2 pr-2 pl-3">
+        <div data-slot="window-controls" className="flex shrink-0 items-center gap-1 pl-1 sm:gap-2 sm:px-2">
           {leading}
-          <Separator orientation="vertical" className="h-4" />
+          <Separator orientation="vertical" className="hidden h-4 sm:block" />
         </div>
       ) : null}
 
@@ -226,7 +229,8 @@ export function TabStrip({
         </button>
       )}
 
-      {actions ? <div className="flex shrink-0 items-center gap-1 pl-2">{actions}</div> : null}
+      {actions ? <div className="flex min-w-0 max-w-[25%] shrink-0 items-center gap-1 overflow-hidden pl-2">{actions}</div> : null}
+      {trailing ? <div data-slot="window-controls" className="ml-auto flex shrink-0 items-center pl-1">{trailing}</div> : null}
     </header>
   );
 }

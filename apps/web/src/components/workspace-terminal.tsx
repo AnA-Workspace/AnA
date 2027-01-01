@@ -4,12 +4,20 @@ import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import { ChevronDownIcon } from "lucide-react";
+import { WorkspaceAction } from "@/components/workbench-controls";
 import { wsBase } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 
-export function WorkspaceTerminal({ workspaceId }: { workspaceId: string }) {
+export function WorkspaceTerminal({ workspaceId, name, focusRequest, onClose }: {
+  workspaceId: string; name: string;
+  /** Changes each time the user opens the panel, never on a workspace switch. */
+  focusRequest: number;
+  onClose: () => void;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const socketRef = useRef<WebSocket>(null);
+  const terminalRef = useRef<Terminal>(null);
   const [connection, setConnection] = useState<"connecting" | "open" | "closed">("connecting");
   const [restart, setRestart] = useState(0);
 
@@ -18,6 +26,7 @@ export function WorkspaceTerminal({ workspaceId }: { workspaceId: string }) {
     const node = host.current;
     const terminal = new Terminal({ cursorBlink: true, scrollback: 3000, fontSize: 13,
       theme: { background: "#171a21", foreground: "#e0e5f0" } });
+    terminalRef.current = terminal;
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(node);
@@ -58,17 +67,28 @@ export function WorkspaceTerminal({ workspaceId }: { workspaceId: string }) {
     };
   }, [workspaceId, restart]);
 
-  return <section className="flex min-h-0 flex-1 flex-col gap-3">
-    <div className="flex items-center justify-between">
-      <span role="status" className="text-xs text-muted-foreground">
+  useEffect(() => {
+    // Focusing on a touch screen would raise the keyboard over the panel.
+    if (host.current?.getClientRects().length && !window.matchMedia("(pointer: coarse)").matches) terminalRef.current?.focus();
+  }, [focusRequest, restart]);
+
+  return <>
+    <div className="flex shrink-0 items-center gap-2 border-b px-3 py-1">
+      <h2 className="shrink-0 text-xs font-medium">터미널</h2>
+      <span className="hidden min-w-0 truncate font-mono text-xs text-muted-foreground sm:inline" title={name}>{name}</span>
+      <span role="status" className="min-w-0 truncate text-xs text-muted-foreground">
         {connection === "open" ? "연결됨" : connection === "closed" ? "연결 종료" : "연결 중…"}
       </span>
-      <div className="flex gap-2">
-        <Button size="sm" variant="outline" disabled={connection !== "open"}
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        <Button size="sm" variant="ghost" className="workbench-touch" disabled={connection !== "open"}
           onClick={() => socketRef.current?.send(JSON.stringify({ type: "stop" }))}>셸 종료</Button>
-        <Button size="sm" variant="outline" onClick={() => { setConnection("connecting"); setRestart((n) => n + 1); }}>다시 연결</Button>
+        <Button size="sm" variant="ghost" className="workbench-touch"
+          onClick={() => { setConnection("connecting"); setRestart((n) => n + 1); }}>다시 연결</Button>
+        <WorkspaceAction caption="터미널 접기" shortcut="Ctrl `" variant="ghost" size="icon-sm" onClick={onClose}>
+          <ChevronDownIcon />
+        </WorkspaceAction>
       </div>
     </div>
-    <div ref={host} aria-label="워크스페이스 터미널" className="min-h-64 flex-1 overflow-hidden rounded-lg bg-[#171a21] p-2" />
-  </section>;
+    <div ref={host} role="group" aria-label="워크스페이스 터미널" className="min-h-0 flex-1 overflow-hidden bg-[#171a21] p-2" />
+  </>;
 }
