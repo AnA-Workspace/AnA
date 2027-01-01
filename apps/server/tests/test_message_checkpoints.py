@@ -1,6 +1,7 @@
 """Real temporary Git worktrees and a mocked chat/API. No external services."""
 
 import asyncio
+import base64
 import json
 import os
 import sqlite3
@@ -14,7 +15,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from starlette.websockets import WebSocketDisconnect
 
-from apps.server.app import message_checkpoints as checkpoints, websocket
+from apps.server.app import message_checkpoints as checkpoints, websocket, workspace_files
 from apps.server.app.runners import RunnerRegistry, TurnRunner
 from apps.server.app.workspace_processes import WorkspaceProcesses
 from packages.governance.session import GateRegistry
@@ -48,6 +49,64 @@ def record(scope, store, change, secrets=()):
     change()
     store.capture_after(scope, turn, secrets)
     return turn
+
+
+@pytest.mark.parametrize("boundary", ["before upload", "during upload", "after upload"])
+async def test_upload_staging_never_enters_checkpoint_content(checkout, monkeypatch, boundary):
+    scope, store = checkout
+    root = scope.root
+    turn = uuid4().hex
+    payload = b"synthetic unfinished upload content\n" * 1024
+    app = FastAPI()
+    app.include_router(workspace_files.router)
+    app.state.pool = None
+    app.state.message_checkpoints = store
+    monkeypatch.setattr(workspace_files, "get_workspace", AsyncMock(return_value=SimpleNamespace(path=str(root))))
+    read = checkpoints._read
+
+    def no_staging_content(fd, name, *args, exclude=False):
+        assert not name.startswith(".ana-upload-") or exclude
+        return read(fd, name, *args, exclude=exclude)
+
+    monkeypatch.setattr(checkpoints, "_read", no_staging_content)
+
+    def assert_private_content_absent():
+        storage = (store.directory / "messages.sqlite3").read_bytes()
+        assert payload not in storage
+        assert base64.b64encode(payload) not in storage
+
+    if boundary == "before upload":
+        store.capture_before(scope, turn, ())
+
+    async def body():
+        yield payload
+        staged, = root.joinpath("nested").glob(".ana-upload-*")
+        assert staged.read_bytes() == payload  # exceeds the writer's buffer
+        if boundary != "before upload":
+            store.capture_before(scope, turn, ())
+        with sqlite3.connect(store.directory / "messages.sqlite3") as conn:
+            baseline = json.loads(conn.execute("SELECT baseline FROM checkpoints WHERE id=?", (turn,)).fetchone()[0])
+        assert all(".ana-upload-" not in path for path in baseline["files"])
+        assert_private_content_absent()
+        (root / "file.txt").write_text("agent edit\n")
+        if boundary != "after upload":
+            store.capture_after(scope, turn, ())
+            assert_private_content_absent()
+        yield b"completed"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/workspaces/project/files/upload", params={"path": "nested/new.txt"},
+                                     headers={"content-type": "application/octet-stream"}, content=body())
+    assert response.status_code == 201, response.text
+    assert (root / "nested/new.txt").read_bytes() == payload + b"completed"
+    assert not list(root.rglob(".ana-upload-*"))
+    if boundary == "after upload":
+        store.capture_after(scope, turn, ())
+    assert_private_content_absent()
+    preview = store.preview(scope, turn)
+    # Excluded files changing across a capture retain the existing fail-closed policy.
+    assert preview["status"] == ("ready" if boundary == "during upload" else "unavailable")
+    assert [item["path"] for item in preview["changes"]] == (["file.txt"] if boundary == "during upload" else [])
 
 
 def test_dirty_staged_new_and_deleted_files_survive_restart(checkout):

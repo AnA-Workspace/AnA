@@ -259,7 +259,9 @@ def _upload_directory(root: Path, parts: tuple[str, ...]):
 async def upload_file(request: Request, workspace_id: str, path: str) -> dict:
     root, target = await _location(request, workspace_id, path)
     parts = path.split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    # Interpret internal paths relative to the selected workspace, so a branch
+    # under its parent's .ana/branches remains usable through its own ID.
+    if any(part in ("", ".", "..", ".ana") for part in parts):
         raise HTTPException(400, "invalid file path")
     checkpoints = getattr(request.app.state, "message_checkpoints", None)
     if checkpoints is not None and root in checkpoints.restores:
@@ -286,8 +288,10 @@ async def upload_file(request: Request, workspace_id: str, path: str) -> dict:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                  0o600, dir_fd=directory)
             created = os.fstat(descriptor)
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
+            # Keep the created inode alive through publication and cleanup;
+            # unlinking its name must not allow inode reuse to pass the checks.
+            with os.fdopen(descriptor, "wb") as stream:
+                try:
                     size = 0
                     async for chunk in request.stream():
                         size += len(chunk)
@@ -297,26 +301,33 @@ async def upload_file(request: Request, workspace_id: str, path: str) -> dict:
                             stream.write(chunk[offset:offset + 64 * 1024])
                     stream.flush()
                     os.fsync(stream.fileno())
-                if checkpoints is not None and root in checkpoints.restores:
-                    raise HTTPException(409, "이 작업 공간에서 코드 복원이 진행 중입니다.")
-                # Recheck the parent after streaming; a renamed directory or
-                # replacement symlink must not redirect the published file.
-                with _upload_directory(root, tuple(parts[:-1])) as current:
-                    latest, original = os.fstat(current), os.fstat(directory)
-                    if (latest.st_dev, latest.st_ino) != (original.st_dev, original.st_ino):
-                        raise HTTPException(409, "upload directory changed")
-                # link() publishes a completed file exclusively: never replace
-                # a competing upload, editor save, directory, or symlink.
-                os.link(temporary, parts[-1], src_dir_fd=directory,
-                        dst_dir_fd=directory, follow_symlinks=False)
-            finally:
-                try:
-                    remaining = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
-                except FileNotFoundError:
-                    pass
-                else:
-                    if (remaining.st_dev, remaining.st_ino) == (created.st_dev, created.st_ino):
-                        os.unlink(temporary, dir_fd=directory)
+                    if checkpoints is not None and root in checkpoints.restores:
+                        raise HTTPException(409, "이 작업 공간에서 코드 복원이 진행 중입니다.")
+                    # Recheck the parent after streaming; a renamed directory or
+                    # replacement symlink must not redirect the published file.
+                    with _upload_directory(root, tuple(parts[:-1])) as current:
+                        latest, original = os.fstat(current), os.fstat(directory)
+                        if (latest.st_dev, latest.st_ino) != (original.st_dev, original.st_ino):
+                            raise HTTPException(409, "upload directory changed")
+                    try:
+                        staged = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError as exc:
+                        raise HTTPException(409, "upload staging file changed") from exc
+                    if (not stat.S_ISREG(staged.st_mode)
+                            or (staged.st_dev, staged.st_ino) != (created.st_dev, created.st_ino)):
+                        raise HTTPException(409, "upload staging file changed")
+                    # link() publishes a completed file exclusively: never replace
+                    # a competing upload, editor save, directory, or symlink.
+                    os.link(temporary, parts[-1], src_dir_fd=directory,
+                            dst_dir_fd=directory, follow_symlinks=False)
+                finally:
+                    try:
+                        remaining = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if (remaining.st_dev, remaining.st_ino) == (created.st_dev, created.st_ino):
+                            os.unlink(temporary, dir_fd=directory)
     except FileExistsError as exc:
         raise HTTPException(409, "file already exists") from exc
     except FileNotFoundError as exc:

@@ -339,6 +339,32 @@ async def test_upload_workspace_lookup_and_isolation(checkout, upload_client, mo
 
 
 @pytest.mark.asyncio
+async def test_upload_blocks_internal_workspaces_but_allows_selected_branch(checkout, upload_client, monkeypatch):
+    root, _ = checkout
+    branch = root / ".ana/branches/feature"
+    branch.mkdir(parents=True)
+    (branch / "docs").mkdir()
+    worktree = root / ".ana/worktrees/worker"
+    worktree.mkdir(parents=True)
+    nested = root / "docs/.ana/branches/other"
+    nested.mkdir(parents=True)
+
+    async def lookup(_pool, workspace_id):
+        return {"branch": SimpleNamespace(path=str(root)), "feature": SimpleNamespace(path=str(branch))}.get(workspace_id)
+
+    monkeypatch.setattr(workspace_files, "get_workspace", lookup)
+    for path in (".ana/branches/feature/new", ".ana/worktrees/worker/new", "docs/.ana/branches/other/new"):
+        response = await upload_client.post(UPLOAD_URL, params={"path": path}, content=b"blocked")
+        assert response.status_code == 400, response.text
+        assert not (root / path).exists()
+    for path in ("new", "docs/new"):
+        response = await upload_client.post("/workspaces/feature/files/upload", params={"path": path}, content=b"allowed")
+        assert response.status_code == 201, response.text
+        assert (branch / path).read_bytes() == b"allowed"
+    assert not list(root.rglob(".ana-upload-*"))
+
+
+@pytest.mark.asyncio
 async def test_upload_rejects_oversize_header_without_reading_body(checkout, upload_client):
     root, _ = checkout
 
@@ -478,6 +504,39 @@ async def test_upload_refuses_parent_replaced_during_stream(checkout, upload_cli
     assert not (root / "docs/new").exists()
     assert not (root / "old-docs/new").exists()
     assert not list(root.rglob(".ana-upload-*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["file", "symlink", "directory", "removed"])
+async def test_upload_refuses_staging_replaced_during_stream(checkout, upload_client, replacement):
+    root, _ = checkout
+    staged = None
+
+    async def replaced():
+        nonlocal staged
+        yield b"partial"
+        staged, = root.glob(".ana-upload-*")
+        staged.unlink()
+        if replacement == "file":
+            staged.write_bytes(b"substituted")
+        elif replacement == "symlink":
+            staged.symlink_to(root / "README.md")
+        elif replacement == "directory":
+            staged.mkdir()
+        yield b"rest"
+
+    response = await upload_client.post(UPLOAD_URL, params={"path": "new"}, content=replaced())
+    assert response.status_code == 409, response.text
+    assert not (root / "new").exists()
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    if replacement == "file":
+        assert staged.read_bytes() == b"substituted"
+    elif replacement == "symlink":
+        assert staged.is_symlink() and staged.readlink() == root / "README.md"
+    elif replacement == "directory":
+        assert staged.is_dir()
+    else:
+        assert not staged.exists()
 
 
 @pytest.mark.asyncio
