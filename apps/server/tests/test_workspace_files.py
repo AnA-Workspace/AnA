@@ -601,3 +601,244 @@ async def test_upload_does_not_replace_competing_symlink(checkout, upload_client
     assert (root / "new").is_symlink()
     assert (root / "README.md").read_bytes() == b"hello\n"
     assert not list(root.rglob(".ana-upload-*"))
+
+
+async def entry_request(client, action, path, destination="renamed"):
+    if action == "move":
+        return await client.post("/workspaces/branch/files/move", json={"path": path, "destination": destination},
+                                 headers={"content-type": "application/json"})
+    return await client.delete("/workspaces/branch/files/entry", params={"path": path})
+
+
+@pytest.mark.parametrize("source,destination", [
+    ("README.md", "renamed.md"), ("README.md", "docs/새 이름.bin"), ("docs/note.md", "root.bin"),
+])
+async def test_move_preserves_binary_inode_and_refreshes_status(checkout, upload_client, source, destination):
+    root, _ = checkout
+    payload = bytes(range(256)) * 20
+    (root / source).write_bytes(payload)
+    original = (root / source).stat()
+    await upload_client.get("/workspaces/branch/files")
+    response = await entry_request(upload_client, "move", source, destination)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"path": destination}
+    assert not (root / source).exists()
+    assert (root / destination).read_bytes() == payload
+    assert (root / destination).stat().st_ino == original.st_ino
+    tree = (await upload_client.get("/workspaces/branch/files", params={"path": str(Path(destination).parent)})).json()
+    assert destination in {item["path"] for item in tree["entries"]}
+    assert str(root) in workspace_files._git_status_cache
+
+
+@pytest.mark.parametrize("path", ["README.md", "docs/note.md"])
+async def test_delete_regular_file_and_refreshes_status(checkout, upload_client, path):
+    root, _ = checkout
+    await upload_client.get("/workspaces/branch/files")
+    response = await entry_request(upload_client, "delete", path)
+    assert response.status_code == 200 and response.json() == {"path": path}
+    assert not (root / path).exists()
+    assert str(root) not in workspace_files._git_status_cache
+    assert (root / "docs").is_dir()
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+@pytest.mark.parametrize("path,status", [
+    ("", 400), (".", 400), ("./README.md", 400), ("docs//note.md", 400), ("docs/", 400),
+    ("../outside", 400), ("/outside", 400), ("docs/../README.md", 400), ("docs\\note.md", 400),
+    ("bad\x00name", 400), (".git/config", 400), ("docs/.git/config", 400),
+    (".ana/branches/other/file", 400), ("docs/.ana/worktrees/file", 400),
+    (".ana-upload-test", 400), ("docs/.ana-edit-test", 400), (".ana-restore-test/file", 400),
+    ("missing", 404), ("absent/file", 404), ("README.md/file", 400), ("docs", 400),
+])
+async def test_mutations_reject_unsafe_missing_and_nonregular_sources(checkout, upload_client, action, path, status):
+    root, _ = checkout
+    response = await entry_request(upload_client, action, path)
+    assert response.status_code == status, response.text
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    assert (root / "docs/note.md").read_bytes() == b"note\n"
+    assert not (root / "renamed").exists()
+
+
+@pytest.mark.parametrize("destination,status", [
+    ("README.md", 409), ("docs", 409), ("docs/note.md", 409),
+    ("missing/new", 404), ("README.md/new", 400), ("../new", 400), ("/new", 400),
+    ("docs//new", 400), ("docs/./new", 400), (".git/new", 400),
+    (".ana/branches/new", 400), ("docs/.ana-upload-test", 400), ("", 400),
+])
+async def test_move_rejects_duplicate_and_invalid_destinations(checkout, upload_client, destination, status):
+    root, _ = checkout
+    response = await entry_request(upload_client, "move", "README.md", destination)
+    assert response.status_code == status, response.text
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    assert (root / "docs/note.md").read_bytes() == b"note\n"
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+async def test_mutations_reject_symlinks_and_special_files(checkout, upload_client, tmp_path, action):
+    root, _ = checkout
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"outside")
+    (root / "link").symlink_to(outside / "file")
+    (root / "dirlink").symlink_to(outside, target_is_directory=True)
+    (root / "dangling").symlink_to(outside / "missing")
+    workspace_files.os.mkfifo(root / "fifo")
+    for path in ("link", "dirlink/file", "dangling", "fifo"):
+        response = await entry_request(upload_client, action, path)
+        assert response.status_code == 400, response.text
+    if action == "move":
+        for path in ("link", "dirlink/new", "dangling"):
+            response = await entry_request(upload_client, action, "README.md", path)
+            assert response.status_code == 400
+    assert (outside / "file").read_bytes() == b"outside"
+    assert (root / "link").is_symlink()
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+async def test_mutations_require_workspace_and_observe_restore_and_overlap(checkout, upload_client, action):
+    root, request = checkout
+    checkpoints = SimpleNamespace(restores={root: object()}, overlaps=set(), turns={root: {"turn"}})
+    request.app.state.message_checkpoints = checkpoints
+    response = await entry_request(upload_client, action, "README.md")
+    assert response.status_code == 409
+    assert (root / "README.md").exists() and not checkpoints.overlaps
+    checkpoints.restores.clear()
+    url = "/workspaces/missing/files/" + ("move" if action == "move" else "entry")
+    if action == "move":
+        response = await upload_client.post(url, json={"path": "README.md", "destination": "new"},
+                                            headers={"content-type": "application/json"})
+    else:
+        response = await upload_client.delete(url, params={"path": "README.md"})
+    assert response.status_code == 404
+    assert (root / "README.md").exists() and not checkpoints.overlaps
+    response = await entry_request(upload_client, action, "README.md")
+    assert response.status_code == 200
+    assert checkpoints.overlaps == {"turn"}
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+@pytest.mark.parametrize("replacement", ["file", "symlink", "removed"])
+async def test_mutations_abort_source_replaced_after_open(checkout, upload_client, monkeypatch, action, replacement):
+    root, _ = checkout
+    real_open = workspace_files.os.open
+    replaced = False
+
+    def race(path, flags, *args, **kwargs):
+        nonlocal replaced
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "README.md" and not replaced:
+            replaced = True
+            (root / path).unlink()
+            if replacement == "file":
+                (root / path).write_bytes(b"replacement")
+            elif replacement == "symlink":
+                (root / path).symlink_to(root / "docs/note.md")
+        return fd
+
+    monkeypatch.setattr(workspace_files.os, "open", race)
+    response = await entry_request(upload_client, action, "README.md")
+    assert response.status_code == 409, response.text
+    assert not (root / "renamed").exists()
+    if replacement == "file":
+        assert (root / "README.md").read_bytes() == b"replacement"
+    elif replacement == "symlink":
+        assert (root / "README.md").is_symlink()
+    assert (root / "docs/note.md").read_bytes() == b"note\n"
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+async def test_mutations_abort_replaced_parent(checkout, upload_client, monkeypatch, action):
+    root, _ = checkout
+    real_open = workspace_files.os.open
+    replaced = False
+
+    def race(path, flags, *args, **kwargs):
+        nonlocal replaced
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "note.md" and not replaced:
+            replaced = True
+            (root / "docs").rename(root / "old-docs")
+            (root / "docs").mkdir()
+        return fd
+
+    monkeypatch.setattr(workspace_files.os, "open", race)
+    response = await entry_request(upload_client, action, "docs/note.md")
+    assert response.status_code == 409
+    assert (root / "old-docs/note.md").read_bytes() == b"note\n"
+    assert not (root / "renamed").exists()
+
+
+async def test_move_atomic_no_replace_under_destination_race(checkout, upload_client, monkeypatch):
+    root, _ = checkout
+    rename = workspace_files._rename_noreplace
+
+    def race(*args):
+        (root / "renamed").write_bytes(b"competitor")
+        rename(*args)
+
+    monkeypatch.setattr(workspace_files, "_rename_noreplace", race)
+    response = await entry_request(upload_client, "move", "README.md")
+    assert response.status_code == 409
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    assert (root / "renamed").read_bytes() == b"competitor"
+
+
+@pytest.mark.parametrize("code,status", [(errno.ENOSYS, 503), (errno.EOPNOTSUPP, 503), (errno.EXDEV, 503),
+                                         (errno.EACCES, 403), (errno.EIO, 500)])
+async def test_move_failure_preserves_source(checkout, upload_client, monkeypatch, code, status):
+    root, _ = checkout
+
+    def fail(*args):
+        raise OSError(code, "synthetic failure")
+
+    monkeypatch.setattr(workspace_files, "_rename_noreplace", fail)
+    response = await entry_request(upload_client, "move", "README.md")
+    assert response.status_code == status
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    assert not (root / "renamed").exists()
+
+
+async def test_move_fails_closed_without_renameat2(checkout, upload_client, monkeypatch):
+    root, _ = checkout
+    monkeypatch.setattr(workspace_files.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace())
+    response = await entry_request(upload_client, "move", "README.md")
+    assert response.status_code == 503
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    assert not (root / "renamed").exists()
+
+
+async def test_delete_failure_preserves_source(checkout, upload_client, monkeypatch):
+    root, _ = checkout
+    unlink = workspace_files.os.unlink
+
+    def fail(path, *args, **kwargs):
+        if path == "README.md":
+            raise OSError(errno.EACCES, "synthetic failure")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_files.os, "unlink", fail)
+    response = await entry_request(upload_client, "delete", "README.md")
+    assert response.status_code == 403
+    assert (root / "README.md").read_bytes() == b"hello\n"
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+async def test_mutations_are_scoped_to_selected_branch_workspace(checkout, upload_client, monkeypatch, action):
+    root, _ = checkout
+    branch = root / ".ana/branches/feature"
+    branch.mkdir(parents=True)
+    (branch / "README.md").write_bytes(b"branch content")
+
+    async def lookup(_pool, workspace_id):
+        return {"parent": SimpleNamespace(path=str(root)), "branch": SimpleNamespace(path=str(branch))}.get(workspace_id)
+
+    monkeypatch.setattr(workspace_files, "get_workspace", lookup)
+    response = await entry_request(upload_client, action, "README.md")
+    assert response.status_code == 200
+    assert not (branch / "README.md").exists()
+    assert (root / "README.md").read_bytes() == b"hello\n"
+    if action == "move":
+        assert (branch / "renamed").read_bytes() == b"branch content"
+        response = await entry_request(upload_client, action, "renamed", "../../../escaped")
+        assert response.status_code == 400
+        assert (branch / "renamed").read_bytes() == b"branch content"

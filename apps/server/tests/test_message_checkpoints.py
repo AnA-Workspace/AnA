@@ -644,3 +644,28 @@ async def test_websocket_turn_has_matching_checkpoint_on_reconnect_and_api(check
     finally:
         release.set()
         await registry.close_all()
+
+
+@pytest.mark.parametrize("action", ["move", "delete"])
+async def test_file_mutations_remain_restorable_through_checkpoints(checkout, monkeypatch, action):
+    scope, store = checkout
+    root = scope.root
+    app = FastAPI()
+    app.include_router(workspace_files.router)
+    app.state.pool = None
+    app.state.message_checkpoints = store
+    monkeypatch.setattr(workspace_files, "get_workspace", AsyncMock(return_value=SimpleNamespace(path=str(root))))
+    turn = uuid4().hex
+    store.capture_before(scope, turn, ())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        if action == "move":
+            response = await client.post("/workspaces/project/files/move",
+                                         json={"path": "file.txt", "destination": "nested/moved.txt"})
+        else:
+            response = await client.delete("/workspaces/project/files/entry", params={"path": "file.txt"})
+    assert response.status_code == 200, response.text
+    store.capture_after(scope, turn, ())
+    assert store.preview(scope, turn)["status"] == "ready"
+    assert store.restore(scope, turn) == (2 if action == "move" else 1)
+    assert (root / "file.txt").read_bytes() == b"committed\n"
+    assert not (root / "nested/moved.txt").exists()
