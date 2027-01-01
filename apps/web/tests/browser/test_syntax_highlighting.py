@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
-WEB = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3211")
+WEB = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3217")
 SESSION = "syntax-fixture"
 SOURCE = '\tconst value = "<&>";  \r\n// second line\n\r\n'
 REPLY = 'Inline `const`\n\n```TS\n  const value = "<&>";  \n\n```\n\n```unknown\nconst value = 42;\n```\n\n```\nconst value = 43;\n```'
@@ -83,7 +83,7 @@ def test_syntax_highlighting():
         file_url = f"{WEB}/files/{SESSION}"
         page.goto(f"{file_url}/example.ts")
         field = page.get_by_role("textbox", name="example.ts 편집")
-        expect(field.locator('[data-syntax="keyword"]')).to_have_text("const")
+        expect(field.locator(".syntax-keyword")).to_have_text("const")
         lf = SOURCE.replace("\r\n", "\n")
         expect(page.get_by_role("button", name="저장", exact=True)).to_be_disabled()
         index = lf.index("value")
@@ -105,17 +105,20 @@ def test_syntax_highlighting():
         save.click()
         expect(save).to_be_disabled()
         assert attempts[-1] == {"content": SOURCE.replace("value", "count"), "revision": "initial"}
-        expect(field.locator('[data-syntax="string"]')).to_have_text('"<&>"')
+        expect(field.locator(".syntax-string")).to_have_text('"<&>"')
 
         for filename in ["notes.unknown", "long.ts"]:
             page.goto(f"{file_url}/{filename}")
             plain = page.get_by_role("textbox", name=f"{filename} 편집")
             expect(plain).to_be_visible()
             expect(plain.locator(".cm-line").first).to_contain_text("const")
-            expect(plain.locator("[data-syntax]")).to_have_count(0)
+            if filename == "long.ts":
+                expect(plain.locator(".syntax-keyword").first).to_have_text("const")
+            else:
+                expect(plain.locator('[class*="syntax-"]')).to_have_count(0)
 
         page.goto(f"{file_url}/Dockerfile")
-        expect(page.get_by_role("textbox", name="Dockerfile 편집").locator('[data-syntax="keyword"]')).to_have_text("FROM")
+        expect(page.get_by_role("textbox", name="Dockerfile 편집").locator(".syntax-keyword")).to_have_text("FROM")
 
         assert not errors, errors
 
