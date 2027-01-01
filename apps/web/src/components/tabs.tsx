@@ -21,6 +21,7 @@ import {
   leaf,
   leaves,
   mapNode,
+  removeHref,
   split as splitPaneTree,
   withTab,
   type DropSide,
@@ -74,10 +75,6 @@ const UNTABBED = ["/ui-harness"];
 
 function titleFor(href: string): string {
   if (STATIC_TITLES[href]) return STATIC_TITLES[href];
-  if (href.startsWith("/development/")) {
-    const panels: Record<string, string> = { changes: "변경 검토", run: "실행", terminal: "터미널", links: "GitHub", activity: "작업 기록" };
-    return panels[href.split("/").at(-1) ?? ""] ?? "작업 공간 도구";
-  }
   // A browser tab carries its address in its path, so a tab restored from
   // storage or opened from a bookmark can name itself without asking.
   if (href === BROWSER_ROUTE) return "브라우저";
@@ -256,6 +253,24 @@ function paneHolding(href: string): Leaf | null {
   return leaves(layout).find((pane) => pane.tabs.includes(href)) ?? null;
 }
 
+/** Saved views can still name the workspace tool pages, which are gone. Drops
+ *  those tabs, landing on the conversation when nothing else was open. */
+function withoutRetired(view: TabLayout, scopeId: string | null): TabLayout {
+  const retired = (href?: string) => Boolean(href?.startsWith("/development/"));
+  if (!view.tabs.some((tab) => retired(tab.href))) return view;
+  let next: PaneNode | null = view.layout;
+  for (const tab of view.tabs) if (next && retired(tab.href)) next = removeHref(next, tab.href);
+  const kept = view.tabs.filter((tab) => !retired(tab.href));
+  if (!next) {
+    const href = scopeId ? `/${encodeURIComponent(scopeId)}` : START_HREF;
+    next = leaf(href);
+    kept.push({ href, title: titleFor(href) });
+  }
+  return { ...view, tabs: kept, layout: next,
+    focused: findLeaf(next, view.focused) ? view.focused : leaves(next)[0].id,
+    lastHref: retired(view.lastHref) ? undefined : view.lastHref };
+}
+
 /** Reads the saved view once, on the client, after hydration has committed.
  *  A record written before panes owned their tabs — or one naming a page
  *  that is no longer open — is dropped rather than half-applied. */
@@ -275,14 +290,14 @@ function restore() {
     if (Array.isArray(record?.workspaceLayouts)) {
       for (const [key, view] of record.workspaceLayouts) {
         if (view?.layout && Array.isArray(view.tabs) && typeof view.focused === "string") {
-          workspaceLayouts.set(key, view);
           adoptIds(view.layout);
+          workspaceLayouts.set(key, withoutRetired(view, key === GLOBAL ? null : key));
         }
       }
     }
     const savedTabs = (parsed as { tabs?: unknown })?.tabs;
     if (!Array.isArray(savedTabs)) return;
-    const valid = savedTabs.filter(
+    let valid = savedTabs.filter(
       (tab): tab is Tab =>
         typeof tab === "object" &&
         tab !== null &&
@@ -290,9 +305,18 @@ function restore() {
         typeof (tab as Tab).title === "string"
     );
     if (!valid.length) return;
+    let savedLayout = (parsed as { layout?: PaneNode })?.layout;
+    let focus = (parsed as { focused?: string })?.focused;
+    if (savedLayout || valid.some((tab) => tab.href.startsWith("/development/"))) {
+      savedLayout ??= leaf(valid[0].href, valid.map((tab) => tab.href));
+      adoptIds(savedLayout);
+      const view = withoutRetired({ tabs: valid, layout: savedLayout, focused: focus ?? "" }, scope);
+      valid = view.tabs;
+      savedLayout = view.layout;
+      focus = view.focused;
+    }
     tabs = valid;
 
-    const savedLayout = (parsed as { layout?: PaneNode })?.layout;
     const known = new Set(valid.map((tab) => tab.href));
     const usable =
       savedLayout &&
@@ -304,8 +328,6 @@ function restore() {
           pane.tabs.includes(pane.active)
       );
     if (usable && savedLayout) {
-      adoptIds(savedLayout);
-      const focus = (parsed as { focused?: string })?.focused;
       commit(savedLayout, focus && findLeaf(savedLayout, focus) ? focus : undefined);
     } else {
       commit(leaf(valid[0].href, valid.map((tab) => tab.href)));

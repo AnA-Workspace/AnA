@@ -207,6 +207,43 @@ async def test_resume_rejects_mismatched_checkout_before_deps_or_cli(tmp_path, m
     assert not (checkout / ".ana").exists()
 
 
+async def test_prerequisite_merge_uses_stored_branch_name_and_pinned_sha(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    _routing(tmp_path, monkeypatch)
+    checkout = _worker_checkout(tmp_path, "feat/consumer")
+    repo = tmp_path / "repo"
+    dependency = tmp_path / "dependency"
+    _git("worktree", "add", "-b", "feat/prerequisite", str(dependency), cwd=repo)
+    (dependency / "dependency.txt").write_text("checked dependency")
+    _git("add", "-A", cwd=dependency)
+    _git("commit", "-m", "dependency", cwd=dependency)
+    pinned = _git("rev-parse", "HEAD", cwd=dependency)
+    _git("commit", "--allow-empty", "-m", "later unverified change", cwd=dependency)
+    _git("commit", "--allow-empty", "-m", "consumer diverges", cwd=checkout)
+    before = _git("rev-parse", "HEAD", cwd=checkout)
+    branch = SimpleNamespace(id="consumer", branch="feat/consumer", path=str(checkout))
+    observed = []
+
+    def factory(*args):
+        assert (checkout / "dependency.txt").read_text() == "checked dependency"
+        assert _git("show", "-s", "--format=%s", "HEAD", cwd=checkout) == "merge: feat/prerequisite"
+        assert _git("show", "-s", "--format=%P", "HEAD", cwd=checkout).split() == [before, pinned]
+        observed.append(_git("rev-parse", "HEAD", cwd=checkout))
+        return FakeWorker("done")
+
+    result = await run_routed_task(
+        "consumer", "implement", worker_factory=factory, workspace_dir=str(repo),
+        usage_tracker=FakeUsage(), native_agents={}, send=lambda frame: asyncio.sleep(0),
+        create_task_branch=lambda title: asyncio.sleep(0, result=branch),
+        upstream=({"id": "dep", "status": "done", "commit": pinned, "branch": "feat/prerequisite"},),
+    )
+
+    assert result["status"] == "done"
+    assert result["worker_base_commit"] == observed[0]
+    assert not (repo / "dependency.txt").exists()
+
+
 async def test_verification_and_execution_survive_checkout_move(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
