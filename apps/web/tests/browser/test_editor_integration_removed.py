@@ -2,7 +2,7 @@
 import json
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -10,18 +10,23 @@ from test_file_path_drop import BASE, CONTEXT, entry, workspace
 
 SOURCE = "const first = 1;"
 REMOVED = re.compile(r"VS ?Code|code-server|컨텍스트 첨부|편집기 내용 첨부|편집기 연결|채팅 첨부", re.I)
+REMOVED_API = re.compile(r"code-server|/(?:editor-)?context", re.I)
+API_PATH = re.compile(r"/(?:threads|workspaces|settings|development|models|usage|agents)(/|\?|$)")
 
 
 def open_app(playwright, viewport):
     browser = playwright.chromium.launch(executable_path=os.environ.get("ANA_TEST_CHROMIUM"))
     page = browser.new_page(viewport=viewport, reduced_motion="reduce")
-    state = {"requests": [], "prompts": [], "terminal": [], "errors": []}
+    state = {"requests": [], "prompts": [], "terminal": [], "terminal_sockets": [], "errors": []}
     page.on("pageerror", lambda error: state["errors"].append(str(error)))
 
     def http(route):
         request = route.request
-        path = urlsplit(request.url).path
-        if request.is_navigation_request():
+        url = urlsplit(request.url)
+        path = url.path
+        # Only Next pages/assets reach the loopback server; every API is mocked.
+        if url.netloc == urlsplit(BASE).netloc and not REMOVED_API.search(path) and (
+                request.is_navigation_request() or not API_PATH.search(path)):
             return route.continue_()
         state["requests"].append((request.method, path))
         if path == "/workspaces":
@@ -52,12 +57,26 @@ def open_app(playwright, viewport):
         socket.on_message(receive)
 
     def terminal(socket):
+        connection = {"url": socket.url, "closed": False}
+        state["terminal_sockets"].append(connection)
+        socket.on_close(lambda code, reason: connection.update(closed=True))
         socket.on_message(lambda message: state["terminal"].append(json.loads(message)))
         socket.send(b"ready\r\n")
 
-    page.route(re.compile(r"/(?:threads|workspaces|settings|development|models|usage|agents)(/|\?|$)"), http)
-    page.route_web_socket(re.compile(r"/ws/chat\?workspace="), chat)
-    page.route_web_socket(re.compile(r"/ws/workspace-terminal\?workspace="), terminal)
+    def websocket(socket):
+        url = urlsplit(socket.url)
+        if url.path == "/ws/chat":
+            chat(socket)
+        elif url.path == "/ws/workspace-terminal":
+            terminal(socket)
+        elif url.netloc == urlsplit(BASE).netloc and url.path.startswith("/_next/"):
+            socket.connect_to_server()
+        else:
+            state["requests"].append(("WS", url.path))
+            socket.close()
+
+    page.route("**/*", http)
+    page.route_web_socket("**/*", websocket)
     return browser, page, state
 
 
@@ -68,7 +87,7 @@ def expect_removed(page):
 
 
 def finish(browser, state):
-    removed = [item for item in state["requests"] if "code-server" in item[1] or "/context" in item[1]]
+    removed = [item for item in state["requests"] if REMOVED_API.search(item[1])]
     assert not removed, removed
     assert not state["errors"], state["errors"]
     browser.close()
@@ -88,6 +107,7 @@ def test_files_chat_and_git():
 
         # Selecting code and editing it leaves the chat draft and the message alone.
         explorer.get_by_role("button", name="main.ts").click()
+        page.wait_for_url(f"{BASE}/files/project/main.ts")
         code = page.get_by_role("textbox", name="main.ts 편집")
         expect(code).to_be_visible()
         expect_removed(page)
@@ -120,11 +140,51 @@ def test_files_chat_and_git():
 def test_terminal():
     with sync_playwright() as p:
         browser, page, state = open_app(p, {"width": 1400, "height": 900})
-        page.goto(f"{BASE}/development/project/terminal")
-        expect(page.get_by_label("워크스페이스 터미널")).to_be_visible()
-        expect(page.get_by_role("status").filter(has_text="연결됨")).to_be_visible()
+        page.goto(f"{BASE}/project")
+        composer = page.get_by_role("textbox", name="메시지 입력")
+        composer.fill("터미널을 열어도 남는 초안")
+        toggle = page.get_by_role("button", name="터미널 열기", exact=True)
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(page.get_by_role("group", name="워크스페이스 터미널", exact=True)).to_have_count(0)
+        assert not state["terminal_sockets"], state["terminal_sockets"]
+        navigations = []
+        page.on("framenavigated", lambda frame: navigations.append(frame.url) if frame == page.main_frame else None)
+
+        toggle.click()
+        panel = page.get_by_role("region", name="main 터미널", exact=True)
+        expect(panel).to_be_visible()
+        expect(panel.get_by_role("group", name="워크스페이스 터미널", exact=True)).to_be_visible()
+        expect(panel.get_by_role("status")).to_have_text("연결됨")
+        close = page.get_by_role("button", name="터미널 닫기", exact=True)
+        expect(close).to_have_attribute("aria-expanded", "true")
+        expect(close).to_have_attribute("aria-controls", panel.get_attribute("id"))
+        connections = state["terminal_sockets"]
+        # React development mode may open and clean up a preliminary effect.
+        assert len([connection for connection in connections if not connection["closed"]]) == 1, connections
+        assert all(parse_qs(urlsplit(connection["url"]).query) == {"workspace": ["project"]}
+                   for connection in connections), connections
+        connection_count = len(connections)
+        expect(page).to_have_url(f"{BASE}/project")
+        expect(composer).to_have_value("터미널을 열어도 남는 초안")
         expect_removed(page)
-        assert state["terminal"] and all("key" not in frame for frame in state["terminal"]), state["terminal"]
+        assert any(frame.get("type") == "resize" and frame["rows"] > 0 and frame["cols"] > 0
+                   for frame in state["terminal"]), state["terminal"]
+
+        close.click()
+        expect(panel).to_be_hidden()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        # The icon is keyboard reachable and reopens the existing connection.
+        toggle.focus()
+        toggle.press("Enter")
+        expect(panel).to_be_visible()
+        expect(panel.get_by_role("status")).to_have_text("연결됨")
+        expect(composer).to_have_value("터미널을 열어도 남는 초안")
+        expect(page).to_have_url(f"{BASE}/project")
+        expect_removed(page)
+        assert not navigations, navigations
+        assert len(connections) == connection_count, connections
+        assert len([connection for connection in connections if not connection["closed"]]) == 1, connections
+        assert all("key" not in frame for frame in state["terminal"]), state["terminal"]
         finish(browser, state)
 
 
