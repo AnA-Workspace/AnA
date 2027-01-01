@@ -44,6 +44,10 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
+import { ChatPromptRail } from "@/components/chat-prompt-rail";
+import { ChatTaskRail } from "@/components/chat-task-rail";
+import { collectPromptIndex, collectTaskChecklist } from "@/lib/chat-rails";
+import "./chat-rails.css";
 
 /** What a fresh workspace can be asked for. Three concrete requests beat a
  *  blank rectangle: they say what this thing is for, and one click is faster
@@ -290,6 +294,11 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
   }, [sessionId, activeTasks, streaming, turnsFinished]);
   const currentPromptId = messages.findLast((message) => message.role === "user")?.clientId;
   const durablePlan = currentPromptId ? taskStates.some((task) => task.client_id === currentPromptId) : false;
+  const prompts = useMemo(() => collectPromptIndex(messages), [messages]);
+  const checklist = useMemo(
+    () => workerBranch ? [] : collectTaskChecklist({ plan, messages, taskStates }),
+    [workerBranch, plan, messages, taskStates]
+  );
   const { workspaces } = useWorkspaces();
   const visibleBranchIds = useMemo(() => {
     const selected = workspaces?.find((item) => item.id === sessionId);
@@ -399,7 +408,9 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
         {!workerBranch && <DelegationIsland delegation={delegation} onOpen={openDelegated} />}
 
         <MessageScrollerProvider autoScroll>
-          <MessageScroller className="min-h-0 flex-1">
+          <MessageScroller className="chat-rails-host min-h-0 flex-1">
+            <ChatPromptRail prompts={prompts} viewportRef={conversationViewport} />
+            {checklist.length > 0 && <ChatTaskRail items={checklist} />}
             <MessageScrollerViewport ref={conversationViewport} style={{ scrollbarGutter: "stable both-edges" }} aria-label="대화 본문">
               <MessageScrollerContent className="conversation-column gap-8 pt-7 pb-12 text-base leading-[1.7]">
                 {/* A fresh conversation used to be a blank rectangle above
@@ -491,6 +502,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
                   <MessageScrollerItem
                     key={index}
                     messageId={`m-${index}`}
+                    data-prompt-marker={message.role === "user" && !message.internal ? "" : undefined}
                     // No scrollAnchor: anchoring the user's message to the top
                     // of the viewport jumps the view on every send, and with
                     // full-width replies the jump landed somewhere in the
