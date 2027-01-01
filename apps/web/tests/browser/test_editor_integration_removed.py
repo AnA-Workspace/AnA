@@ -106,7 +106,8 @@ def test_files_chat_and_git():
         composer.fill("질문")
 
         # Selecting code and editing it leaves the chat draft and the message alone.
-        explorer.get_by_role("button", name="main.ts").click()
+        file_button = explorer.get_by_role("button", name="main.ts", exact=True)
+        file_button.click()
         page.wait_for_url(f"{BASE}/files/project/main.ts")
         code = page.get_by_role("textbox", name="main.ts 편집")
         expect(code).to_be_visible()
@@ -119,15 +120,14 @@ def test_files_chat_and_git():
         expect(composer).to_have_value("질문")
         expect_removed(page)
 
-        readme = explorer.get_by_role("button", name="main.ts")
-        readme.drag_to(page.locator(".prompt-bar__field"))
+        file_button.drag_to(page.locator(".prompt-bar__field"))
         expect(page.locator(".prompt-bar__chip-name")).to_have_text(["main.ts"])
         assert not state["prompts"]
         page.get_by_role("button", name="메시지 보내기").click()
         expect(composer).to_have_value("")
         assert state["prompts"] == ["질문\n\n@main.ts"], state["prompts"]
 
-        readme.click()
+        file_button.click()
         expect(code).to_contain_text("// draft")
         explorer.get_by_role("tab", name="Git 이력").click()
         for name in ("Fetch", "Pull", "Push"):
