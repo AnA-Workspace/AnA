@@ -24,22 +24,25 @@ def test_mcp_servers_reports_active_and_why_not(client):
     body = client.get("/mcp/servers?role=worker").json()
 
     assert body["role"] == "worker"
-    names = {entry["name"] for entry in body["active"]} | {
-        entry["name"] for entry in body["inactive"]
-    }
-    assert names == {
+    active = {entry["name"] for entry in body["active"]}
+    inactive = {entry["name"]: entry["reason"] for entry in body["inactive"]}
+    assert active | inactive.keys() == {
         "git", "postgres", "github", "ask", "schedule", "delegate", "branch", "figma", "playwright",
+        "subdelegate",
     }
     # Branch management belongs to the lead: a worker runs inside one task of
     # one turn, and two workers of a fan-out creating branches is how a
     # project grows checkouts nobody asked for.
-    assert "branch" in {entry["name"] for entry in body["inactive"]}
+    assert "branch" in inactive
     # Figma needs a token registered first, so it is listed with that reason
     # rather than failing at the agent's first call.
-    assert "figma" in {entry["name"] for entry in body["inactive"]}
+    assert "figma" in inactive
     # Routed delegation belongs to the lead; workers cannot recursively
     # launch another routed worker through this MCP server.
-    assert "delegate" in {entry["name"] for entry in body["inactive"]}
+    assert "delegate" in inactive
+    # The general worker listing has no task-specific grant.
+    assert "subdelegate" not in active
+    assert inactive["subdelegate"] == "상위 작업이 하위 조사를 허용하지 않았습니다"
     # Every inactive server says why, so the settings page never shows a
     # server that is simply missing with no explanation.
     assert all(entry["reason"] for entry in body["inactive"])
