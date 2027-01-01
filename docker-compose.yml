@@ -47,8 +47,6 @@ services:
       - "8100:8000"
       # Registered development services publish their selected preview port.
       - "8300-8319:8300-8319"
-      # On-demand workspace editors (password protected).
-      - "8320-8339:8320-8339"
     env_file:
       - .env
     volumes:

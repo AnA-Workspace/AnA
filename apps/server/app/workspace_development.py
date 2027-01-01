@@ -1,14 +1,11 @@
 """Workspace review, imports, development commands and GitHub context."""
 import asyncio
 import contextlib
-import html
 import uuid
-from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from apps.server.app import workspace_github as forge, workspace_git as git
@@ -18,8 +15,6 @@ from apps.server.app.workspace_dev_store import (
     read_settings, recent_activity, recent_tasks, record_activity, update_settings,
 )
 from apps.server.app.workspace_processes import PREVIEW_PORTS
-from apps.server.app.workspace_code_server import NO_STORE
-from apps.server.app.workspace_code_context import EXPIRED, context_request
 from packages.orchestrator import worktrees
 from packages.orchestrator.branch_store import create_branch
 from packages.orchestrator.branches import BranchError
@@ -91,71 +86,6 @@ class GitHubAction(BaseModel):
 
 
 BASE = "/workspaces/{workspace_id}/development"
-
-
-@router.post(BASE + "/code-server")
-async def open_code_server(request: Request, workspace_id: str) -> dict:
-    workspace = await find_workspace(request.app, workspace_id)
-    manager = request.app.state.workspace_code_servers
-    entry = await manager.ensure(workspace)
-    token = manager.issue_ticket(workspace_id, entry)
-    url = request.url_for("launch_code_server", workspace_id=workspace_id).include_query_params(token=token)
-    return {"url": str(url)}
-
-
-@router.get(BASE + "/code-server/launch", response_class=HTMLResponse)
-async def launch_code_server(request: Request, workspace_id: str, token: str = "") -> HTMLResponse:
-    entry = await request.app.state.workspace_code_servers.consume_ticket(workspace_id, token)
-    hostname = request.url.hostname
-    if not hostname:
-        raise HTTPException(400, "서버 주소를 확인하세요.", headers=NO_STORE)
-    host = f"[{hostname}]" if ":" in hostname else hostname
-    action = html.escape(f"http://{host}:{entry.port}/login?to=/", quote=True)
-    password = html.escape(entry.password, quote=True)
-    return HTMLResponse(
-        '<!doctype html><html lang="ko"><meta charset="utf-8">'
-        '<title>VS Code 열기</title><body><p>편집기를 여는 중입니다…</p>'
-        f'<form id="login" method="post" action="{action}">'
-        f'<input type="hidden" name="password" value="{password}">'
-        '<noscript><button type="submit">VS Code 열기</button></noscript></form>'
-        '<script>document.getElementById("login").submit()</script></body></html>',
-        headers=NO_STORE,
-    )
-
-
-async def active_editor(request: Request, workspace_id: str):
-    workspace = await find_workspace(request.app, workspace_id)
-    entry = request.app.state.workspace_code_servers.items.get(workspace.id)
-    if (entry is None or entry.process.returncode is not None or entry.context is None
-            or entry.context.server is None or entry.context.root != Path(workspace.path).absolute()):
-        raise HTTPException(409, "이 작업 공간의 VS Code를 먼저 열어 주세요.")
-    return entry
-
-
-@router.post(BASE + "/code-server/context")
-async def begin_code_context(request: Request, workspace_id: str) -> JSONResponse:
-    await context_request(request, start=True)
-    entry = await active_editor(request, workspace_id)
-    return JSONResponse(entry.context.begin(workspace_id), headers=NO_STORE)
-
-
-@router.post(BASE + "/code-server/context/preview")
-async def read_code_context(request: Request, workspace_id: str) -> JSONResponse:
-    receipt = await context_request(request)
-    entry = await active_editor(request, workspace_id)
-    preview = await entry.context.preview(workspace_id, receipt)
-    if entry.process.returncode is not None:
-        raise HTTPException(410, EXPIRED, headers=NO_STORE)
-    return JSONResponse(preview, headers=NO_STORE)
-
-
-@router.delete(BASE + "/code-server/context")
-async def cancel_code_context(request: Request, workspace_id: str) -> JSONResponse:
-    receipt = await context_request(request)
-    entry = await active_editor(request, workspace_id)
-    entry.context.lookup(workspace_id, receipt)
-    del entry.context.pending[receipt]
-    return JSONResponse({}, headers=NO_STORE)
 
 
 class Remote(BaseModel):

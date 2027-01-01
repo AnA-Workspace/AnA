@@ -26,7 +26,6 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from apps.server.app.capabilities import router as capabilities_router
 from apps.server.app.workspace_development import router as workspace_development_router
 from apps.server.app.workspace_processes import WorkspaceProcesses
-from apps.server.app.workspace_code_server import WorkspaceCodeServers
 from apps.server.app.workspace_merge import merge_workspace
 from apps.server.app.workspace_files import router as workspace_files_router
 from apps.server.app import read_only, scheduler
@@ -109,7 +108,6 @@ from packages.orchestrator.workspaces import (
     set_workspace_icon,
     set_workspace_system_prompt,
     forget_workspace,
-    list_branches,
     list_workspaces,
     rename_workspace,
     run_workspace_migrations,
@@ -190,7 +188,6 @@ async def lifespan(app: FastAPI):
 
         app.state.pool = pool
         app.state.workspace_processes = WorkspaceProcesses(pool)
-        app.state.workspace_code_servers = WorkspaceCodeServers()
         app.state.embedding_model = EmbeddingModel()
         # Warmed here rather than on the first turn. The first embedding
         # loads the ONNX model and builds its session, which on a small
@@ -234,7 +231,6 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
-            await app.state.workspace_code_servers.close()
             await scheduler.stop(scheduler_task)
             if discord is not None:
                 await stop_discord_bridge(discord)
@@ -590,10 +586,6 @@ async def delete_workspace(
     conversations with no project to list them under."""
     pool = request.app.state.pool
     existing = await get_workspace(pool, workspace_id)
-    code_servers = getattr(request.app.state, "workspace_code_servers", None)
-    editor_workspaces = [workspace_id]
-    if code_servers is not None and existing is not None and existing.parent_id is None and not existing.conversation_of:
-        editor_workspaces.extend(branch.id for branch in await list_branches(pool, workspace_id))
     if existing is not None and existing.parent_id is not None:
         try:
             await delete_branch(pool, workspace_id, force=force, purge=purge)
@@ -607,9 +599,6 @@ async def delete_workspace(
         if not await forget_workspace(pool, workspace_id, purge=purge):
             raise HTTPException(status_code=404, detail="no such workspace")
     processes = getattr(request.app.state, "workspace_processes", None)
-    if code_servers is not None:
-        for editor_workspace in editor_workspaces:
-            await code_servers.stop_workspace(editor_workspace)
     if processes is not None:
         await processes.stop_workspace(workspace_id)
     runners = getattr(request.app.state, "runners", None)
