@@ -10,96 +10,13 @@
     width: calc(100% - var(--conversation-scrollbar, 0px));
   }
 
-  .workspace-tool-page {
-    container: tool-page / inline-size;
-  }
-
-  @container tool-page (width < 27rem) {
-    .workspace-tool-icon {
-      display: none;
-    }
-  }
-
   .workspace-header {
-    min-height: 3.25rem;
+    min-height: 2.75rem;
   }
 
   .workspace-action {
     cursor: pointer;
     transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
-  }
-
-  .workbench-nav {
-    scrollbar-width: none;
-  }
-
-  .workbench-nav::-webkit-scrollbar {
-    display: none;
-  }
-
-  .workbench-indicator {
-    pointer-events: none;
-    position: absolute;
-    top: var(--indicator-y, 0);
-    left: 0;
-    height: var(--indicator-h, 0);
-    width: var(--indicator-w, 0);
-    transform: translateX(var(--indicator-x, 0));
-    border-radius: var(--radius-md);
-    background: var(--card);
-    box-shadow: inset 0 0 0 1px var(--border);
-    transition: transform 180ms cubic-bezier(.2,.75,.25,1), width 180ms cubic-bezier(.2,.75,.25,1);
-  }
-
-  .workbench-indicator[data-ready="false"] {
-    visibility: hidden;
-  }
-
-  .workbench-review {
-    container: review / inline-size;
-  }
-
-  .review-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .review-grid .review-files {
-    display: none;
-  }
-
-  @container review (width >= 43rem) {
-    .review-grid {
-      grid-template-columns: clamp(12rem, 27cqi, 17rem) minmax(0, 1fr);
-      align-items: start;
-    }
-
-    .review-grid .review-files {
-      display: block;
-    }
-
-    .review-grid .review-picker {
-      display: none;
-    }
-  }
-
-  .review-diff-row {
-    display: grid;
-    grid-template-columns: 3rem minmax(0, 1fr);
-    min-width: 0;
-  }
-
-  .review-diff-row[data-wrap="false"] {
-    grid-template-columns: 3rem max-content;
-    min-width: max-content;
-  }
-
-  .review-diff-row[data-wrap="false"] code {
-    white-space: pre;
-  }
-
-  .workbench-task-glyph[data-state="running"] {
-    animation: workbench-turn 1.3s linear infinite;
   }
 
   .tool-call-chip { position: relative; overflow: hidden; }
@@ -153,13 +70,12 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .workspace-action, .workbench-indicator, .workbench-command [cmdk-item] {
+    .workspace-action, .workbench-command [cmdk-item] {
       transition: none;
     }
     .workbench-expand,
     .workbench-command [cmdk-item]:nth-child(-n + 6),
     .workbench-lattice > span,
-    .workbench-task-glyph[data-state="running"],
     .workbench-send[data-motion="sent"] svg {
       animation: none;
     }
@@ -171,7 +87,6 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes workbench-turn { to { transform: rotate(1turn); } }
 @keyframes workbench-signal {
   from { transform: scaleY(.45); opacity: .55; }
   to { transform: scaleY(1); opacity: 1; }

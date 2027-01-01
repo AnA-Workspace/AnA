@@ -10,6 +10,14 @@ const nextConfig: NextConfig = {
   // controls there — the questionnaire's Previous button among them, which
   // a click then cannot reach. Dev-only, like the badge.
   devIndicators: false,
+  // The workspace tool pages are gone; their bookmarks land on the workspace.
+  async redirects() {
+    return [{
+      source: "/development/:workspace/:panel(changes|run|terminal|links|activity)",
+      destination: "/:workspace",
+      permanent: false,
+    }];
+  },
 };
 
 export default nextConfig;

@@ -38,6 +38,7 @@ function Pane({
   focused,
   split,
   leading,
+  trailing,
   actions,
   children,
 }: {
@@ -46,6 +47,7 @@ function Pane({
   /** True when more than one pane is on screen — then this pane is iframe-only. */
   split: boolean;
   leading?: ReactNode;
+  trailing?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
 }) {
@@ -67,8 +69,9 @@ function Pane({
       className="relative flex min-h-0 min-w-0 flex-1 flex-col"
       onMouseDown={(event) => {
         // Tab buttons handle their own navigation. Focusing first can push
-        // the URL of a tab that its close button is about to remove.
-        if (!(event.target as Element).closest('[data-slot="tab"]')) focusPane(node.id);
+        // the URL of a tab that its close button is about to remove. Window
+        // controls only sit in this strip; they do not act on its pane.
+        if (!(event.target as Element).closest('[data-slot="tab"], [data-slot="window-controls"]')) focusPane(node.id);
       }}
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes(TAB_DRAG_TYPE)) return;
@@ -97,7 +100,7 @@ function Pane({
       {/* Every pane carries its own tabs. Splitting the screen is how a
           second strip comes about — there is no separate window-wide bar to
           disagree with it. */}
-      <TabStrip pane={node} leading={leading} actions={actions} />
+      <TabStrip pane={node} leading={leading} trailing={trailing} actions={actions} />
 
       <div className="relative flex min-h-0 min-w-0 flex-1">
         {split && node.active ? (
@@ -173,11 +176,13 @@ function Divider({
 function Split({
   node,
   leading,
+  trailing,
   actions,
   children,
 }: {
   node: Extract<PaneNode, { kind: "split" }>;
   leading?: ReactNode;
+  trailing?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
 }) {
@@ -191,13 +196,13 @@ function Split({
       className={cn("flex min-h-0 min-w-0 flex-1", node.dir === "row" ? "flex-row" : "flex-col")}
     >
       <div className="flex min-h-0 min-w-0" style={{ flex: `${node.ratio} 1 0%` }}>
-        {/* The sidebar trigger belongs to the leftmost strip, wherever that
-            ends up in the tree. */}
-        <Branch node={first} leading={leading} actions={actions}>{children}</Branch>
+        {/* The sidebar trigger belongs to the leftmost strip and the window's
+            own controls to the top right one, wherever those end up. */}
+        <Branch node={first} leading={leading} trailing={node.dir === "col" ? trailing : undefined} actions={actions}>{children}</Branch>
       </div>
       <Divider id={node.id} dir={node.dir} container={container} />
       <div className="flex min-h-0 min-w-0" style={{ flex: `${1 - node.ratio} 1 0%` }}>
-        <Branch node={second} actions={actions}>{children}</Branch>
+        <Branch node={second} trailing={node.dir === "row" ? trailing : undefined} actions={actions}>{children}</Branch>
       </div>
     </div>
   );
@@ -206,18 +211,20 @@ function Split({
 function Branch({
   node,
   leading,
+  trailing,
   actions,
   children,
 }: {
   node: PaneNode;
   leading?: ReactNode;
+  trailing?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
 }) {
   const { focusedPane, panes } = useTabs();
   if (node.kind === "split") {
     return (
-      <Split node={node} leading={leading} actions={actions}>
+      <Split node={node} leading={leading} trailing={trailing} actions={actions}>
         {children}
       </Split>
     );
@@ -230,6 +237,7 @@ function Branch({
       focused={focused}
       split={split}
       leading={leading}
+      trailing={trailing}
       actions={focused ? actions : undefined}
     >
       {children}
@@ -248,10 +256,12 @@ function Branch({
  *  a rewrite of every page into something mountable twice. */
 export function PaneHost({
   leading,
+  trailing,
   actions,
   children,
 }: {
   leading?: ReactNode;
+  trailing?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
 }) {
@@ -275,7 +285,7 @@ export function PaneHost({
 
   return (
     <div data-slot="pane-host" className="flex min-h-0 min-w-0 flex-1">
-      <Branch node={panes} leading={leading} actions={actions}>
+      <Branch node={panes} leading={leading} trailing={trailing} actions={actions}>
         {children}
       </Branch>
     </div>
