@@ -67,7 +67,7 @@ export interface PromptBarProps {
   setDraft: Dispatch<SetStateAction<string>>;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   connected?: boolean;
-  hasContext?: boolean;
+  hasQuote?: boolean;
   describeRoute?: (model: PromptBarModel | undefined, effort: string) => string;
   placeholder?: string;
   sources?: PromptBarSource[];
@@ -263,7 +263,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   setDraft,
   inputRef,
   connected = true,
-  hasContext = false,
+  hasQuote = false,
   describeRoute,
   placeholder = 'Ask anything',
   sources = DEFAULT_SOURCES,
@@ -332,7 +332,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
       : open === 'model' ? models : [];
   const cursor = Math.min(active, Math.max(0, list.length - 1));
   const activeKey = list[cursor]?.key;
-  const canSend = connected && !sending && (draft.trim().length > 0 || attachments.length > 0 || hasContext);
+  const canSend = connected && !sending && (draft.trim().length > 0 || attachments.length > 0 || hasQuote);
   const armed = busy || canSend;
   const selectedEffort = effort === undefined ? selection : effort;
   const selectedIndex = efforts.indexOf(selectedEffort ?? defaultEffort);
