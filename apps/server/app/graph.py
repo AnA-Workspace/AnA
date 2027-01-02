@@ -29,6 +29,7 @@ from packages.orchestrator.breaker import (
     rate_limit_exceeded,
     thread_budget_exceeded,
 )
+from packages.governance.codex_accounts import is_current as is_current_account
 from packages.governance.secrets import mask as mask_secrets
 from packages.observability.agent_usage import metered_stream, token_measurement
 from packages.observability.codex_usage import read_rate_limits as read_codex_rate_limits
@@ -428,7 +429,9 @@ async def _work_the_task(
             if not run.model:
                 run.model = route.model
             combined = f"{run.error}\n{run.output}"
-            if run.failed and (is_usage_limit(combined) or is_auth_failure(combined)):
+            if run.failed and is_current_account(adapter) and (
+                is_usage_limit(combined) or is_auth_failure(combined)
+            ):
                 cooldowns.trip(
                     label_for(route.agent, route.model), reason=(run.error or "")[:200]
                 )
@@ -644,6 +647,7 @@ async def _plan_with_failover(configurable, agent, model, effort, writer, tracer
             rung_model, rung_effort = model, effort
         else:
             rung_model, rung_effort = settings_for(rung.agent)
+        adapter = None
         try:
             adapter = _resolve_adapter(
                 configurable, rung.agent, rung.auth_mode,
@@ -688,7 +692,7 @@ async def _plan_with_failover(configurable, agent, model, effort, writer, tracer
         except Exception as exc:  # noqa: BLE001 - an unavailable auth mode is skipped
             last_error = str(exc)
         quota_limited = rung.tier and is_usage_limit(last_error)
-        if quota_limited:
+        if quota_limited and is_current_account(adapter):
             shared_cooldowns().trip(rung.label, reason=last_error[:200])
         if index + 1 < len(chain):
             if rung.tier and not quota_limited and chain[index + 1].tier != rung.tier:
@@ -939,7 +943,7 @@ async def _stream_turn(
         outcome.caught_exc = exc
         outcome.usage_limited = is_usage_limit(str(exc))
     finally:
-        if agent == "codex" and usage_tracker is not None:
+        if agent == "codex" and usage_tracker is not None and is_current_account(adapter):
             # Codex prints tokens but not limits, so its real window
             # utilization is read back from the rollout log the turn just
             # wrote (packages/observability/codex_usage.py). In `finally`
@@ -1704,6 +1708,12 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
                     blocks=_timeline_blocks(configurable),
                 )
                 continue
+            can_resume = getattr(adapter, "can_resume", None)
+            if attempt_session_id and can_resume is not None and not can_resume(attempt_session_id):
+                # Recorded under another Codex account: start over there with
+                # the whole conversation, which a resume would have carried.
+                attempt_session_id = None
+                attempt_prompt = conversation.attach(augmented_prompt)
             if gate_session is not None:
                 gate_session.current_agent = rung.agent
                 gate_session.current_model = rung_model
@@ -1790,7 +1800,8 @@ async def call_lead_agent(state: GraphState, config: RunnableConfig) -> dict:
             ) else None
             if rung.tier:
                 if outcome.usage_limited:
-                    shared_cooldowns().trip(rung.label, reason=(outcome.error_text or "")[:200])
+                    if is_current_account(adapter):
+                        shared_cooldowns().trip(rung.label, reason=(outcome.error_text or "")[:200])
                     if follow_up is None:
                         tier_exhausted = True
                         for_error_text = f"「{requested_tier}」 단계와 그 아래 단계의 사용량 한도를 모두 소진했습니다."

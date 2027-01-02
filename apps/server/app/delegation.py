@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from apps.server.app.graph import _run_worker, attribute
 from apps.server.app import read_only as read_only_runtime
+from packages.governance.codex_accounts import is_current as is_current_account
 from packages.governance.secrets import mask as mask_secrets
 from packages.governance.atomic import write_text
 from packages.governance.subagent_scope import Scope
@@ -663,7 +664,7 @@ async def _run_ladder(
             await announce()
             return {"status": "done", "output": output, "agent": route.agent}
         combined = f"{error}\n{output}"
-        if is_usage_limit(combined) or is_auth_failure(combined):
+        if is_current_account(adapter) and (is_usage_limit(combined) or is_auth_failure(combined)):
             # About the account, not this task: the next worker should start one
             # rung further down instead of finding out the same way.
             cooldowns.trip(label_for(route.agent, route.model), reason=error[:200])
