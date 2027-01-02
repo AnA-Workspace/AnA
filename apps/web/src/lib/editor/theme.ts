@@ -22,6 +22,13 @@ const theme = EditorView.theme({
   ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.5rem" },
   ".cm-content": { padding: "0.75rem 0", caretColor: "var(--foreground)" },
   ".cm-line": { padding: "0 0.75rem" },
+  ".cm-indentGuides": {
+    backgroundImage: `repeating-linear-gradient(to right, ${mix("--foreground", 20)} 0 1px, transparent 1px calc(var(--indent-unit) * 1ch))`,
+    backgroundOrigin: "content-box",
+    backgroundRepeat: "no-repeat",
+    // Stop just short of the code so that no guide touches its first character.
+    backgroundSize: "calc(var(--indent-columns) * 1ch - 1px) 100%",
+  },
   ".cm-gutters": { backgroundColor: "var(--muted)", color: "var(--muted-foreground)", border: "none" },
   ".cm-activeLine": { backgroundColor: mix("--foreground", 4) },
   ".cm-activeLineGutter": { backgroundColor: mix("--foreground", 8), color: "var(--foreground)" },
