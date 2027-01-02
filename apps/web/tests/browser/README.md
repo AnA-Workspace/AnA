@@ -210,3 +210,16 @@ ANA_E2E_WEB=http://127.0.0.1:3211 python3 apps/web/tests/browser/test_key_reveal
   모서리만 입력창과 같은 반경이고, 아래쪽 여백은 입력창 뒤에 겹친다.
 - 각각·함께·없음과 컨텍스트 없음, 데스크톱·모바일, 라이트·다크를 확인한다.
 - 작은 화면의 긴 목록, 우선 실행 확인, 전송, 연결 끊김, 인용 제거를 확인한다.
+
+`test_chat_rails.py` (HTTP·WebSocket 대역)
+
+- 요청 색인과 작업 진행 표시를 입력창·하단 여백까지 포함한 각 채팅 패널의 세로
+  중심과 실제 좌표로 비교한다. 여러 줄 입력, 인용, 대기 요청, 스크롤과 크기 변경에도 유지한다.
+- 데스크톱 가로 분할·모바일 세로 분할과 하단 터미널, 320px·390px, 라이트·다크를 확인한다.
+- 색인의 원문·중복·키보드·터치 이동, 실시간 작업·재연결, 팝오버와 입력창의 겹침을 검사한다.
+- `ANA_TEST_SHOTS`에 디렉터리를 지정하면 화면과 좌표 JSON을 보존한다.
+
+```bash
+ANA_E2E_WEB=http://127.0.0.1:3279 ANA_TEST_CHROMIUM=/usr/bin/chromium \
+python3 apps/web/tests/browser/test_chat_rails.py
+```
