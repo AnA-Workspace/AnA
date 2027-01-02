@@ -685,25 +685,6 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
 
         {/* Outside the scroll area and never shrinking, so the composer stays
             on screen no matter how long the transcript gets. */}
-        {queued.length > 0 && (
-          <section aria-label="대기 중인 요청" className={`conversation-column pt-2${conversationContext ? " pb-8" : ""}`}>
-            <p className="text-xs text-muted-foreground">대기 중인 요청 · 현재 작업이 끝나면 순서대로 실행됩니다</p>
-            {queued.map((item) => (
-              <div key={item.client_id} className="flex items-center gap-2 border-b py-2 text-sm">
-                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{item.text}</span>
-                <button type="button" disabled={!connected} onClick={() => {
-                  if (window.confirm("현재 작업을 중단하고 이 요청을 먼저 실행할까요? 이미 수행된 파일 변경과 다른 대기 요청은 유지됩니다.")) {
-                    prioritize(item.client_id);
-                  }
-                }}
-                  className="shrink-0 rounded border px-2 py-1 text-xs disabled:opacity-50"
-                  title="현재 작업을 중단하고 이 요청을 먼저 실행합니다. 이미 수행된 변경은 유지됩니다.">
-                  지금 바로 보내기
-                </button>
-              </div>
-            ))}
-          </section>
-        )}
         <Composer
           key={sessionId}
           sessionId={sessionId}
@@ -711,6 +692,27 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
           ref={composerRef}
           preferredAgent={preferredAgent}
           context={conversationContext}
+          pending={queued.length > 0 && (
+            <section aria-label="대기 중인 요청" className="py-2">
+              <p className="text-xs text-muted-foreground">대기 중인 요청 · 현재 작업이 끝나면 순서대로 실행됩니다</p>
+              <ul tabIndex={0} aria-label="대기 중인 요청 목록" className="mt-1 max-h-[min(11rem,22dvh)] divide-y overflow-y-auto">
+                {queued.map((item) => (
+                  <li key={item.client_id} className="flex items-start gap-2 py-1 text-sm">
+                    <span className="min-w-0 flex-1 py-1 whitespace-pre-wrap wrap-anywhere">{item.text}</span>
+                    <Button type="button" variant="outline" size="sm" className="workbench-touch" disabled={!connected}
+                      title="현재 작업을 중단하고 이 요청을 먼저 실행합니다. 이미 수행된 변경은 유지됩니다."
+                      onClick={() => {
+                        if (window.confirm("현재 작업을 중단하고 이 요청을 먼저 실행할까요? 이미 수행된 파일 변경과 다른 대기 요청은 유지됩니다.")) {
+                          prioritize(item.client_id);
+                        }
+                      }}>
+                      지금 바로 보내기
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           connectionVersion={connectionVersion}
           onRoutingTier={sendRoutingTier}
           onSubmit={sendMessage}
