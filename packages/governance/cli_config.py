@@ -89,10 +89,14 @@ def prepare_codex_home(
         if target.exists():
             link.symlink_to(target)
 
-    atomic.write_text(
-        home / "hooks.json", json.dumps(_hook_entry(python_executable), indent=2)
-    )
+    write_codex_hooks(home, python_executable)
     return home
+
+
+def write_codex_hooks(home: os.PathLike | str, python_executable: str = "python3") -> Path:
+    return atomic.write_text(
+        Path(home) / "hooks.json", json.dumps(_hook_entry(python_executable), indent=2)
+    )
 
 
 # Kimi keeps hooks in its config file rather than a separate one, so ANA's

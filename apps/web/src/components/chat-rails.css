@@ -1,10 +1,11 @@
-/* Slim, vertically centred rails at the edges of the chat viewport.
+/* Slim, vertically centred rails at the edges of the full chat pane.
    The host is a container so a narrow pane or split view reserves room for
    both rails instead of letting them sit on top of the transcript. */
 .chat-rails-host {
   --chat-rail-width: 1.75rem;
   position: relative;
   display: flex;
+  flex-direction: column;
   min-height: 0;
   min-width: 0;
   flex: 1;
@@ -131,7 +132,14 @@
   z-index: 25;
   width: max-content;
   max-width: min(22rem, calc(100cqw - 2 * var(--chat-rail-width) - 2rem));
-  max-height: calc(100cqh - 1rem);
+  max-height: max(0px, calc(var(--chat-transcript-height) - 1rem));
+  /* Clamp the centred popover to the transcript, clear of the input. The
+     percentages here refer to the popover's own height. */
+  translate: 0 clamp(
+    calc(var(--chat-transcript-top) + 0.5rem - 50cqh + 50%),
+    0px,
+    calc(var(--chat-transcript-bottom) - 0.5rem - 50cqh - 50%)
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 0.75rem;

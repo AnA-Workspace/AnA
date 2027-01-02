@@ -2,6 +2,7 @@
 @import "tw-animate-css";
 @import "./tailwind-extras.css";
 @import "./workbench.css";
+@import "./markdown-file.css";
 
 @custom-variant dark (&:is(.dark *));
 

@@ -68,6 +68,11 @@ class Cooldowns:
         self._until.pop(label, None)
         self._reasons.pop(label, None)
 
+    def clear_agent(self, agent: str) -> None:
+        for label in list(self._until):
+            if label.split("/", 1)[0] == agent:
+                self.clear(label)
+
 
 # One per server process. Workers are launched from several places (the plan
 # fan-out, the lead's delegate tool) and a limit one of them hit is a limit for

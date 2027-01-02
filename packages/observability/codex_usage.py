@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from packages.governance.codex_accounts import CodexAccounts
+
 FIVE_HOUR = "five_hour"
 SEVEN_DAY = "seven_day"
 
@@ -39,7 +41,11 @@ FILES_CHECKED = 5
 def default_codex_home() -> Path:
     """Where ANA's own CODEX_HOME lives — the same directory
     packages/governance/cli_config.prepare_codex_home() builds, shared with
-    workspace containers through the state volume."""
+    workspace containers through the state volume. A linked account selected
+    in the settings has a home, and therefore limits, of its own."""
+    account = CodexAccounts().active()
+    if account.managed:
+        return account.home
     state_dir = os.environ.get("ANA_STATE_DIR", os.path.expanduser("~/.ana"))
     return Path(os.environ.get("CODEX_HOME") or Path(state_dir) / "codex_home")
 
