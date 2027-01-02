@@ -2,9 +2,11 @@ import asyncio
 import json
 import os
 import signal
+from contextlib import aclosing
 from typing import AsyncIterator, Optional
 
 from packages.adapters.base import AdapterEvent, AgentAdapter
+from packages.governance.codex_accounts import CodexAccount, redact_cli_error
 
 
 # Lines the CLI writes to stderr on a perfectly healthy run. They are not
@@ -55,9 +57,13 @@ class CodexAdapter(AgentAdapter):
         command_prefix: Optional[list[str]] = None,
         system_prompt: Optional[str] = None,
         mcp_args: Optional[list[str]] = None,
+        account: Optional[CodexAccount] = None,
     ):
         self.workspace_dir = workspace_dir
         self.env = env
+        # Whose login env["CODEX_HOME"] holds. Fixed for this adapter: after a
+        # switch in the settings a new adapter is built instead.
+        self.account = account
         self.executable = executable
         self.model = model
         # Codex has no --effort flag; reasoning effort is a config value, so
@@ -143,6 +149,16 @@ class CodexAdapter(AgentAdapter):
             args += ["--model", self.model]
         if self.effort:
             args += ["-c", f'model_reasoning_effort="{self.effort}"']
+        if self.account is not None and self.account.managed:
+            args += [
+                "-c", 'cli_auth_credentials_store="file"',
+                "-c", 'forced_login_method="chatgpt"',
+                "-c", 'model_provider="openai"',
+                "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+                "-c", f"sqlite_home={json.dumps(str(self.account.home), ensure_ascii=False)}",
+                "-c", 'mcp_oauth_credentials_store="file"',
+                "-c", f"features.hooks={str(self.hooks_enabled).lower()}",
+            ]
         args += self.mcp_args
         args += [
             f"[시스템 지시]\n{self.system_prompt}\n\n{prompt}"
@@ -150,6 +166,17 @@ class CodexAdapter(AgentAdapter):
             else prompt
         ]
         return args
+
+    def can_resume(self, session_id: str) -> bool:
+        """False for a session recorded under another account's home."""
+        if self.account is None:
+            return True
+        if self.command_prefix:
+            return self.account.owns_session(session_id, self.account.home)
+        return self.account.owns_session(
+            session_id, self.env.get("CODEX_HOME")
+            or os.path.join(self.env.get("HOME") or os.path.expanduser("~"), ".codex")
+        )
 
     async def run_stream(
         self, prompt: str, session_id: Optional[str] = None
@@ -159,6 +186,29 @@ class CodexAdapter(AgentAdapter):
         recorded by ANA, and if the CLI has since lost the file (a changed
         CODEX_HOME, a cleaned-up session directory) the conversation should
         continue, not die on bookkeeping."""
+        if self.account is not None:
+            problem = self.account.problem()
+            if problem:
+                yield AdapterEvent(type="error", text=problem, is_error=True)
+                return
+            if session_id and not self.can_resume(session_id):
+                session_id = None
+            with self.account.running(self):
+                try:
+                    async with aclosing(self._run_resumable(prompt, session_id)) as events:
+                        async for event in events:
+                            yield event
+                finally:
+                    if self.account.managed and self._process is not None and self._process.returncode is None:
+                        await self.terminate()
+            return
+        async with aclosing(self._run_resumable(prompt, session_id)) as events:
+            async for event in events:
+                yield event
+
+    async def _run_resumable(
+        self, prompt: str, session_id: Optional[str]
+    ) -> AsyncIterator[AdapterEvent]:
         saw_missing_rollout = False
         async for event in self._run_once(prompt, session_id):
             if (
@@ -182,7 +232,7 @@ class CodexAdapter(AgentAdapter):
         stdin_text = args[-1]
         args[-1] = "-"
 
-        self._process = await asyncio.create_subprocess_exec(
+        spawn = asyncio.create_subprocess_exec(
             *args,
             cwd=self.workspace_dir,
             env=self.env,
@@ -198,6 +248,17 @@ class CodexAdapter(AgentAdapter):
             # thread-store writer lock held by the native child.
             start_new_session=True,
         )
+        if self.account is not None and self.account.managed:
+            # Keep the account pinned until a cancelled launch obtains its
+            # handle, so run_stream can terminate it before allowing removal.
+            spawning = asyncio.create_task(spawn)
+            try:
+                self._process = await asyncio.shield(spawning)
+            except asyncio.CancelledError:
+                self._process = await spawning
+                raise
+        else:
+            self._process = await spawn
 
         assert self._process.stdin is not None
         self._process.stdin.write(stdin_text.encode("utf-8"))
@@ -319,7 +380,7 @@ class CodexAdapter(AgentAdapter):
                 reported_error = True
                 yield AdapterEvent(
                     type="error",
-                    text=_error_text(raw_event),
+                    text=redact_cli_error(self.account, _error_text(raw_event)),
                     session_id=resolved_session_id,
                     is_error=True,
                     raw=raw_event,
@@ -333,7 +394,9 @@ class CodexAdapter(AgentAdapter):
             # a provider 400 used to surface as "Reading additional input from
             # stdin...", because that warning was the last error event and it
             # overwrote the real one.
-            text = _meaningful_stderr(stderr_bytes.decode("utf-8", errors="replace"))
+            text = redact_cli_error(
+                self.account, _meaningful_stderr(stderr_bytes.decode("utf-8", errors="replace")),
+            )
             if text or not reported_error:
                 yield AdapterEvent(
                     type="error",

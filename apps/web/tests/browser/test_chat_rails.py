@@ -1,7 +1,7 @@
 """Left prompt index and right task checklist rails, with mocked HTTP/WS APIs.
 
-Run against a Next dev server on port 3272 (no live server, DB or Docker):
-  ANA_E2E_WEB=http://127.0.0.1:3272 \
+Run against a Next dev server on port 3279 (no live server, DB or Docker):
+  ANA_E2E_WEB=http://127.0.0.1:3279 \
   ANA_TEST_CHROMIUM=/usr/bin/chromium \
   python3 apps/web/tests/browser/test_chat_rails.py
 """
@@ -9,11 +9,12 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-BASE = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3272")
+BASE = os.environ.get("ANA_E2E_WEB", "http://127.0.0.1:3279")
 CONTEXT = {"limit": 1000, "recent_tokens": 0, "summary_tokens": 0, "compacted": False}
 MULTILINE = "첫 번째 줄\n두 번째 줄\n세 번째 줄"
 OLD_PROMPT = "같은 요청"
@@ -137,28 +138,65 @@ def open_app(playwright, viewport, **context_options):
     return browser, ctx, page, state
 
 
-def rail_geometry(page):
-    return page.evaluate("""() => {
-      const host = document.querySelector('.chat-rails-host').getBoundingClientRect();
-      const left = document.querySelector('[data-slot=chat-prompt-rail]')?.getBoundingClientRect();
-      const right = document.querySelector('[data-slot=chat-task-rail]')?.getBoundingClientRect();
-      const composer = document.querySelector('textarea')?.closest('.conversation-column')?.getBoundingClientRect();
-      const content = document.querySelector('[data-slot=message-scroller-content]');
-      const boxes = [...content.querySelectorAll('p')].map(p => p.getBoundingClientRect())
-        .filter(r => r.width > 0 && r.height > 0);
-      return { host: {top: host.top, bottom: host.bottom, left: host.left, right: host.right,
-                      centerY: (host.top + host.bottom) / 2},
-               left: left && {top: left.top, bottom: left.bottom, left: left.left, right: left.right,
-                              width: left.width, centerY: (left.top + left.bottom) / 2},
-               right: right && {top: right.top, bottom: right.bottom, left: right.left, right: right.right,
-                                width: right.width, centerY: (right.top + right.bottom) / 2},
-               composerTop: composer?.top,
-               overlapsText: boxes.some(r => (left && r.left < left.right && r.right > left.left &&
-                                              r.top < left.bottom && r.bottom > left.top)
-                                         || (right && r.left < right.right && r.right > right.left &&
-                                              r.top < right.bottom && r.bottom > right.top)),
-               overflow: document.documentElement.scrollWidth > innerWidth };
+def rail_geometry(root):
+    return root.locator('.conversation-layout').evaluate("""async pane => {
+      // Let flex layout and its ResizeObserver settle after composer changes.
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      const box = el => { const r = el.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+                width: r.width, height: r.height, centerY: (r.top + r.bottom) / 2}; };
+      const left = pane.querySelector('[data-slot=chat-prompt-rail]');
+      const right = pane.querySelector('[data-slot=chat-task-rail]');
+      const field = pane.querySelector('.prompt-bar__field');
+      const input = pane.querySelector('textarea');
+      const transcript = pane.querySelector('[data-slot=message-scroller-viewport]');
+      const boxes = [...pane.querySelectorAll('[data-slot=message-scroller-content] p')]
+        .map(box).filter(r => r.width > 0 && r.height > 0);
+      const overlaps = (a, b) => a.left < b.right && a.right > b.left &&
+                                a.top < b.bottom && a.bottom > b.top;
+      const rails = [left, right].filter(Boolean).map(box);
+      const inputBox = box(input);
+      const hit = pane.ownerDocument.elementFromPoint(
+        (inputBox.left + inputBox.right) / 2, inputBox.centerY);
+      return {host: box(pane.querySelector('.chat-rails-host') || pane),
+              // The page shell's full content area is independent of the rail host.
+              pane: box(pane.parentElement),
+              left: left && box(left), right: right && box(right),
+              transcript: box(transcript), field: box(field),
+              composerTop: pane.querySelector('textarea').closest('.conversation-column').getBoundingClientRect().top,
+              overlapsText: boxes.some(r => rails.some(rail => overlaps(r, rail))),
+              overlapsInput: rails.some(r => overlaps(r, box(field))),
+              inputReachable: hit === input,
+              overflow: pane.ownerDocument.documentElement.scrollWidth > pane.ownerDocument.defaultView.innerWidth};
     }""")
+
+
+def check_centered(root):
+    g = rail_geometry(root)
+    for side in ('left', 'right'):
+        assert abs(g[side]['centerY'] - g['pane']['centerY']) <= 2, g
+        assert g[side]['left'] >= g['pane']['left'] and g[side]['right'] <= g['pane']['right'], g
+        assert g[side]['top'] >= g['pane']['top'] and g[side]['bottom'] <= g['pane']['bottom'], g
+    assert not g['overflow'] and not g['overlapsText'] and not g['overlapsInput'], g
+    assert g['inputReachable'], g
+    return g
+
+
+def check_popover(root, panel):
+    g = rail_geometry(root)
+    box = panel.bounding_box()
+    assert box['y'] >= g['transcript']['top'] - 1, (box, g)
+    assert box['y'] + box['height'] <= g['transcript']['bottom'] + 1, (box, g)
+    assert box['x'] >= g['pane']['left'] and box['x'] + box['width'] <= g['pane']['right'], (box, g)
+
+
+def evidence(page, name, geometry):
+    if directory := os.environ.get('ANA_TEST_SHOTS'):
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(path / f'{name}.png'))
+        (path / f'{name}.json').write_text(json.dumps(geometry, ensure_ascii=False, indent=2))
 
 
 def expect_jump(page, index):
@@ -189,12 +227,11 @@ def test_desktop_prompt_index():
         # 28 old + 2 duplicate + 1 multiline; aggregation turn is excluded.
         expect(ticks).to_have_count(31)
         expect(left.locator('button[aria-label*="하위 작업 결과 취합"]')).to_have_count(0)
-        g = rail_geometry(page)
+        g = check_centered(page)
         assert abs(g["left"]["centerY"] - g["host"]["centerY"]) <= 2, g
         assert g["left"]["width"] <= 32, g
         assert not g["overlapsText"], g
         assert not g["overflow"], g
-        assert g["left"]["bottom"] < g["composerTop"], g
 
         # Hover shows the exact original multiline wording.
         multi = left.locator('button[aria-label*="첫 번째 줄"]')
@@ -258,7 +295,7 @@ def test_desktop_task_checklist_and_live_updates():
         page.goto(f"{BASE}/project", wait_until="networkidle")
         rail = page.locator("[data-slot=chat-task-rail]")
         expect(rail).to_be_visible()
-        g = rail_geometry(page)
+        g = check_centered(page)
         assert abs(g["right"]["centerY"] - g["host"]["centerY"]) <= 2, g
         assert g["right"]["width"] <= 32, g
         assert not g["overlapsText"], g
@@ -283,6 +320,8 @@ def test_desktop_task_checklist_and_live_updates():
         # Panel stays inside the chat viewport, clear of the composer.
         box = panel.bounding_box()
         assert box["y"] >= g["host"]["top"] and box["y"] + box["height"] <= min(g["host"]["bottom"], g["composerTop"]), box
+
+        check_popover(page, panel)
 
         # Live plan replaces the historical checklist for the new turn.
         socket = state["sockets"]["project"][-1]
@@ -322,9 +361,8 @@ def test_desktop_task_checklist_and_live_updates():
 
         page.get_by_role("button", name="터미널 열기").click()
         expect(page.get_by_role("group", name="워크스페이스 터미널")).to_be_visible()
-        g = rail_geometry(page)
+        g = check_centered(page)
         assert not g["overlapsText"] and not g["overflow"], g
-        assert g["left"]["bottom"] < g["composerTop"] and g["right"]["bottom"] < g["composerTop"], g
         page.get_by_role("button", name="터미널 닫기").click()
 
         page.get_by_role("button", name="브라우저 탭 열기").click()
@@ -335,15 +373,10 @@ def test_desktop_task_checklist_and_live_updates():
         expect(split).to_be_visible()
         chat = split.frame_locator('iframe[title="/project"]')
         expect(chat.locator('[data-slot="chat-prompt-rail"] button')).to_have_count(31)
-        g = chat.locator('.chat-rails-host').evaluate("""el => {
-          const host = el.getBoundingClientRect();
-          const left = el.querySelector('[data-slot=chat-prompt-rail]').getBoundingClientRect();
-          const right = el.querySelector('[data-slot=chat-task-rail]').getBoundingClientRect();
-          const text = el.querySelector('[data-prompt-marker] p')?.getBoundingClientRect();
-          return { contained: left.left >= host.left && right.right <= host.right,
-                   textClear: text && text.left >= left.right && text.right <= right.left };
-        }""")
-        assert g["contained"] and g["textClear"], g
+        check_centered(chat)
+        chat.locator('textarea').fill('분할 창 초안\n둘째 줄\n셋째 줄\n넷째 줄')
+        check_centered(chat)
+        evidence(page, 'desktop-split', rail_geometry(chat))
         assert not state["errors"], state["errors"]
         ctx.close()
         browser.close()
@@ -355,10 +388,9 @@ def test_switch_narrow_touch_and_dark():
             p, {"width": 390, "height": 844}, has_touch=True, is_mobile=True, color_scheme="dark", reduced_motion="reduce")
         page.goto(f"{BASE}/project", wait_until="networkidle")
         expect(page.locator("html")).to_have_class(re.compile(r"\bdark\b"))
-        g = rail_geometry(page)
+        g = check_centered(page)
         assert not g["overflow"], g
         assert not g["overlapsText"], g
-        assert g["left"]["bottom"] < g["composerTop"] and g["right"]["bottom"] < g["composerTop"], g
 
         ticks = page.locator("[data-slot=chat-prompt-rail] button[data-prompt-index]")
         expect(ticks).to_have_count(31)
@@ -384,6 +416,8 @@ def test_switch_narrow_touch_and_dark():
         box = panel.bounding_box()
         assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
 
+        check_popover(page, panel)
+
         # Workspace switch leaves the previous conversation's rails behind.
         menu = page.get_by_role("button", name="프로젝트 목록 열기 또는 닫기")
         menu.tap()
@@ -399,8 +433,120 @@ def test_switch_narrow_touch_and_dark():
         browser.close()
 
 
+def test_full_pane_center_through_layout_changes():
+    with sync_playwright() as p:
+        for device, viewport in (('desktop', {'width': 1400, 'height': 900}),
+                                 ('mobile', {'width': 390, 'height': 844})):
+            for scheme in ('light', 'dark'):
+                name = f'{device}-{scheme}'
+                browser, ctx, page, state = open_app(
+                    p, viewport, color_scheme=scheme, reduced_motion='reduce',
+                    has_touch=device == 'mobile', is_mobile=device == 'mobile')
+                page.goto(f'{BASE}/project', wait_until='networkidle')
+                expect(page.locator('[data-slot=chat-task-rail]')).to_be_visible()
+                initial = check_centered(page)
+                evidence(page, f'{name}-initial', initial)
+
+                field = page.locator('textarea')
+                draft = '작성 중인 요청\n둘째 줄\n셋째 줄\n넷째 줄\n다섯째 줄\n여섯째 줄'
+                field.fill(draft)
+                expanded = check_centered(page)
+                assert expanded['field']['height'] > initial['field']['height'] + 40, (initial, expanded)
+                assert abs(expanded['right']['centerY'] - initial['right']['centerY']) <= 2
+                evidence(page, f'{name}-multiline', expanded)
+
+                # Real text selection opens the existing quote action.
+                answer = page.locator('[data-answer-text] p').last
+                answer.scroll_into_view_if_needed()
+                answer.evaluate("""el => {
+                  const range = document.createRange(); range.selectNodeContents(el);
+                  const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+                }""")
+                page.get_by_role('button', name='질문하기', exact=True).click()
+                expect(page.get_by_role('figure', name='답변 인용')).to_be_visible()
+                check_centered(page)
+                evidence(page, f'{name}-quote', rail_geometry(page))
+
+                emit(state['sockets']['project'][-1], {'type': 'queue', 'items': [
+                    {'client_id': 'queued-layout', 'text': '대기 요청\n다음 줄', 'agent': 'codex', 'started_at': 1}]})
+                expect(page.get_by_role('region', name='대기 중인 요청')).to_be_visible()
+                both = check_centered(page)
+                assert abs(both['right']['centerY'] - initial['right']['centerY']) <= 2, (initial, both)
+                assert both['transcript']['height'] < expanded['transcript']['height'], (expanded, both)
+                evidence(page, f'{name}-queue-quote', both)
+
+                # Long rails remain scrollable; their overlays stay above the input.
+                trigger = page.locator('[data-slot=chat-task-rail] button')
+                trigger.click()
+                panel = page.locator('[data-slot=chat-task-checklist]')
+                expect(panel).to_be_visible()
+                check_popover(page, panel)
+                evidence(page, f'{name}-checklist', rail_geometry(page))
+                trigger.press('Escape')
+                expect(panel).to_have_count(0)
+                ticks = page.locator('[data-slot=chat-prompt-rail] button[data-prompt-index]')
+                ticks.first.focus()
+                ticks.first.press('Home')
+                expect(page.locator('[data-slot=chat-prompt-preview]')).to_be_visible()
+                check_popover(page, page.locator('[data-slot=chat-prompt-preview]'))
+                page.keyboard.press('Escape')
+                scroller = page.get_by_role('region', name='대화 본문')
+                for position in ('0', 'el.scrollHeight'):
+                    scroller.evaluate(f'el => el.scrollTop = {position}')
+                    check_centered(page)
+                expect(field).to_have_value(draft)
+
+                page.get_by_role('button', name='인용 제거').click()
+                expect(page.get_by_role('figure', name='답변 인용')).to_have_count(0)
+                check_centered(page)  # Queue only.
+                emit(state['sockets']['project'][-1], {'type': 'queue', 'items': []})
+                expect(page.locator('[data-slot=composer-panel]')).to_have_count(0)
+                field.fill('')
+                check_centered(page)
+
+                # A narrow or shorter local pane recalculates both centres.
+                page.set_viewport_size({'width': 1000 if device == 'desktop' else 320,
+                                        'height': 700 if device == 'desktop' else 568})
+                check_centered(page)
+                page.get_by_role('button', name='터미널 열기').click()
+                terminal = page.get_by_role('group', name='워크스페이스 터미널')
+                expect(terminal).to_be_visible()
+                terminal_geometry = check_centered(page)
+                assert terminal_geometry['pane']['bottom'] <= terminal.bounding_box()['y'] + 1
+                evidence(page, f'{name}-terminal', terminal_geometry)
+                page.get_by_role('button', name='터미널 닫기').click()
+                check_centered(page)
+                if device == 'mobile':
+                    page.set_viewport_size(viewport)
+                    page.get_by_role('button', name='브라우저 탭 열기').click()
+                    # Drop the chat tab into the bottom half of the current
+                    # pane, using the same native drag data as the tab strip.
+                    page.locator('[data-slot=tab][data-href="/project"]').evaluate("""tab => {
+                      const target = tab.closest('[data-slot=pane]');
+                      const dataTransfer = new DataTransfer();
+                      tab.dispatchEvent(new DragEvent('dragstart', {bubbles: true, dataTransfer}));
+                      const r = target.getBoundingClientRect();
+                      const init = {bubbles: true, cancelable: true, dataTransfer,
+                                    clientX: (r.left + r.right) / 2, clientY: r.bottom - 5};
+                      target.dispatchEvent(new DragEvent('dragover', init));
+                      target.dispatchEvent(new DragEvent('drop', init));
+                      tab.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer}));
+                    }""")
+                    split = page.locator('[data-slot=pane-split][data-direction=col]')
+                    expect(split).to_be_visible()
+                    chat = split.frame_locator('iframe[title="/project"]')
+                    expect(chat.locator('[data-slot=chat-task-rail]')).to_be_visible()
+                    check_centered(chat)
+                    chat.locator('textarea').fill('분할 창 초안\n둘째 줄\n셋째 줄')
+                    check_centered(chat)
+                    evidence(page, f'{name}-split', rail_geometry(chat))
+                assert not state['errors'], state['errors']
+                ctx.close()
+                browser.close()
+
+
 if __name__ == "__main__":
     for test in (test_desktop_prompt_index, test_desktop_task_checklist_and_live_updates,
-                 test_switch_narrow_touch_and_dark):
+                 test_switch_narrow_touch_and_dark, test_full_pane_center_through_layout_changes):
         test()
         print(f"PASS {test.__name__}")

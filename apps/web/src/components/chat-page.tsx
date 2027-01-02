@@ -250,11 +250,19 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
     const layout = conversationLayout.current;
     const viewport = conversationViewport.current;
     if (!layout || !viewport) return;
-    const align = () => layout.style.setProperty(
-      "--conversation-scrollbar", `${viewport.offsetWidth - viewport.clientWidth}px`,
-    );
+    const align = () => {
+      layout.style.setProperty("--conversation-scrollbar", `${viewport.offsetWidth - viewport.clientWidth}px`);
+      // Popovers stay in the transcript even though their triggers are now
+      // centred in the full pane, including the composer and bottom padding.
+      const pane = layout.getBoundingClientRect();
+      const transcript = viewport.getBoundingClientRect();
+      layout.style.setProperty("--chat-transcript-top", `${transcript.top - pane.top}px`);
+      layout.style.setProperty("--chat-transcript-bottom", `${transcript.bottom - pane.top}px`);
+      layout.style.setProperty("--chat-transcript-height", `${transcript.height}px`);
+    };
     const resize = new ResizeObserver(align);
     resize.observe(viewport);
+    resize.observe(layout);
     align();
     return () => resize.disconnect();
   }, []);
@@ -376,7 +384,10 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
         <span className="shrink-0 text-xs text-destructive">연결 끊김</span>
       )}
     >
-      <div ref={conversationLayout} className="conversation-layout relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <MessageScrollerProvider autoScroll>
+      <div ref={conversationLayout} className="conversation-layout chat-rails-host">
+        <ChatPromptRail prompts={prompts} viewportRef={conversationViewport} />
+        {checklist.length > 0 && <ChatTaskRail items={checklist} />}
         {/* A phone shows one screen at a time, and the one thing that cannot
             wait is the request blocking the turn. Above the transcript, not
             inside it: the transcript is scrolled to its end, so anything
@@ -407,10 +418,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
 
         {!workerBranch && <DelegationIsland delegation={delegation} onOpen={openDelegated} />}
 
-        <MessageScrollerProvider autoScroll>
-          <MessageScroller className="chat-rails-host min-h-0 flex-1">
-            <ChatPromptRail prompts={prompts} viewportRef={conversationViewport} />
-            {checklist.length > 0 && <ChatTaskRail items={checklist} />}
+          <MessageScroller className="min-h-0 flex-1">
             <MessageScrollerViewport ref={conversationViewport} style={{ scrollbarGutter: "stable both-edges" }} aria-label="대화 본문">
               <MessageScrollerContent className="conversation-column gap-8 pt-7 pb-12 text-base leading-[1.7]">
                 {/* A fresh conversation used to be a blank rectangle above
@@ -681,7 +689,6 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
             </MessageScrollerViewport>
             <MessageScrollerButton />
           </MessageScroller>
-        </MessageScrollerProvider>
 
         {/* Outside the scroll area and never shrinking, so the composer stays
             on screen no matter how long the transcript gets. */}
@@ -743,6 +750,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
           onQuote={(text) => composerRef.current?.quoteReply(text)} />
 
       </div>
+      </MessageScrollerProvider>
     </PageShell>
 
     </>
