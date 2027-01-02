@@ -590,6 +590,52 @@ export async function saveSettings(patch: Partial<AnaSettings>): Promise<AnaSett
   return payload as AnaSettings;
 }
 
+/** The reserved account: whatever login the server machine already had. */
+export const CODEX_HOST_ACCOUNT = "host";
+
+export type CodexAccount = { id: string; label: string; available: boolean };
+export type CodexAccounts = { active_id: string; accounts: CodexAccount[] };
+export type CodexLogin = {
+  login_id: string;
+  verification_url: string;
+  user_code: string;
+  /** Seconds. */
+  expires_in: number;
+};
+export type CodexLoginStatus = {
+  status: "pending" | "completed" | "expired" | "failed";
+  message?: string;
+};
+
+function codexRequest<T>(path: string, method = "GET", body?: unknown, init?: RequestInit) {
+  return api<T>(`/settings/codex/${path}`, {
+    method,
+    cache: "no-store",
+    ...(body === undefined
+      ? null
+      : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+    ...init,
+  });
+}
+
+export const fetchCodexAccounts = () => codexRequest<CodexAccounts>("accounts");
+
+export const selectCodexAccount = (id: string) =>
+  codexRequest<CodexAccounts>("active", "PUT", { id });
+
+export const removeCodexAccount = (id: string) =>
+  codexRequest<CodexAccounts>(`accounts/${encodeURIComponent(id)}`, "DELETE");
+
+export const startCodexLogin = (label: string) =>
+  codexRequest<CodexLogin>("login", "POST", { label });
+
+export const fetchCodexLoginStatus = (loginId: string, signal: AbortSignal) =>
+  codexRequest<CodexLoginStatus>("login/status", "POST", { login_id: loginId }, { signal });
+
+/** `keepalive` lets this finish when it is sent because the page is closing. */
+export const cancelCodexLogin = (loginId: string) =>
+  codexRequest<void>(`login/${encodeURIComponent(loginId)}`, "DELETE", undefined, { keepalive: true });
+
 /** What one agent's half of a manual usage sync did. `refreshed: false` is a
  *  normal answer — Codex may have no log yet, and the Claude probe can come
  *  back without a rate-limit event — so `reason` is what the UI shows. */
