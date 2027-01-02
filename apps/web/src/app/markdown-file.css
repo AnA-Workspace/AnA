@@ -34,5 +34,5 @@
   .markdown-file :where(th, td) { @apply border px-3 py-2; }
   .markdown-file :where(th) { @apply min-w-24 font-semibold; }
   .markdown-file :where(th:not([align] > *)) { @apply text-start; }
-  .markdown-file :where(td:not([valign], [valign] > *)) { @apply align-top; }
+  .markdown-file :where(td:not([valign], tr[valign] > td, :is(thead, tbody, tfoot)[valign] > tr > td)) { @apply align-top; }
 }

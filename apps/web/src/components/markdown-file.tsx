@@ -55,6 +55,16 @@ function withoutNode<T extends { node?: unknown }>(props: T): Omit<T, "node"> {
   return rest;
 }
 
+function tableProps<T extends { node?: unknown }>(props: T) {
+  const rest = withoutNode(props);
+  // HAST calls this vAlign; React only accepts the HTML spelling, valign.
+  if ("vAlign" in rest) {
+    Object.assign(rest, { valign: rest.vAlign });
+    delete rest.vAlign;
+  }
+  return rest;
+}
+
 /** A markdown file, with the HTML GitHub would render in it.
  *
  *  Separate from `Markdown`, which shows agent output and keeps HTML as text. */
@@ -89,9 +99,15 @@ export const MarkdownFile = memo(function MarkdownFile({ workspaceId, path, chil
       ),
       table: (props) => (
         <div role="region" aria-label="표" tabIndex={0} className="max-w-full overflow-x-auto rounded-md focus-visible:outline-2 focus-visible:outline-ring">
-          <table {...withoutNode(props)} />
+          <table {...tableProps(props)} />
         </div>
       ),
+      thead: (props) => <thead {...tableProps(props)} />,
+      tbody: (props) => <tbody {...tableProps(props)} />,
+      tfoot: (props) => <tfoot {...tableProps(props)} />,
+      tr: (props) => <tr {...tableProps(props)} />,
+      th: (props) => <th {...tableProps(props)} />,
+      td: (props) => <td {...tableProps(props)} />,
     };
   }, [workspaceId, path]);
   return (

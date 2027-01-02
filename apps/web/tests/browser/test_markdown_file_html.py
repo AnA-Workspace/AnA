@@ -52,6 +52,20 @@ Press <kbd>Ctrl</kbd>, H<sub>2</sub>O, x<sup>2</sup>, one<br>two, `<b>inline</b>
   </tbody>
 </table>
 
+<table valign="middle">
+  <thead valign="bottom">
+    <tr><th>Header bottom</th><th valign="top">Header top</th><th>one<br>two<br>three<br>four</th></tr>
+  </thead>
+  <tbody valign="bottom">
+    <tr><td>Group bottom</td><td valign="top">Cell top</td><td>one<br>two<br>three<br>four</td></tr>
+    <tr valign="middle"><td>Row middle</td><td valign="bottom">Cell bottom</td><td>one<br>two<br>three<br>four</td></tr>
+    <tr valign="baseline"><td>Row baseline</td><td valign="middle">Cell middle</td><td>one<br>two<br>three<br>four</td></tr>
+  </tbody>
+  <tfoot valign="top">
+    <tr><td>Footer top</td><td>Footer peer</td><td>one<br>two<br>three<br>four</td></tr>
+  </tfoot>
+</table>
+
 | Left | Right |
 | :--- | ----: |
 | a <kbd>K</kbd> | b |
@@ -189,6 +203,29 @@ def check(browser, width, scheme):
     expect(doc.get_by_role("cell", name="b", exact=True)).to_have_css("text-align", "right")
     expect(doc.locator("td kbd")).to_have_text("K")
 
+    for text, alignment in (("Header bottom", "bottom"), ("Header top", "top"),
+                            ("Group bottom", "bottom"), ("Cell top", "top"),
+                            ("Row middle", "middle"), ("Cell bottom", "bottom"),
+                            ("Row baseline", "baseline"), ("Cell middle", "middle"),
+                            ("Footer top", "top")):
+        cell = doc.get_by_role("columnheader" if text.startswith("Header") else "cell", name=text, exact=True)
+        expect(cell).to_have_css("vertical-align", alignment)
+        # Check the text position too: an attribute alone does not prove layout.
+        gaps = cell.evaluate("""node => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const text = range.getBoundingClientRect(), cell = node.getBoundingClientRect();
+            return { top: text.top - cell.top, bottom: cell.bottom - text.bottom };
+        }""")
+        if alignment in ("top", "baseline"):
+            assert gaps["top"] < gaps["bottom"] - 20, (text, gaps)
+        elif alignment == "bottom":
+            assert gaps["bottom"] < gaps["top"] - 20, (text, gaps)
+        else:
+            assert abs(gaps["top"] - gaps["bottom"]) < 4, (text, gaps)
+    for tag in ("table", "thead", "tbody", "tfoot", "tr", "th", "td"):
+        expect(doc.locator(f"{tag}[valign]").first).to_have_count(1)
+
     doc.locator("[data-footnote-ref]").click()
     expect(doc.locator("li[id='user-content-fn-1']")).to_be_focused()
     assert page.url.endswith("/docs/README.md"), page.url
@@ -212,6 +249,8 @@ def check(browser, width, scheme):
         page.screenshot(path=f"{SHOTS}/readme-{width}-{scheme}.png")
         doc.locator("table").first.scroll_into_view_if_needed()
         page.screenshot(path=f"{SHOTS}/tables-{width}-{scheme}.png")
+        doc.locator("table").nth(1).scroll_into_view_if_needed()
+        page.screenshot(path=f"{SHOTS}/alignment-{width}-{scheme}.png")
 
     page.goto(f"{WEB}/files/{WORKSPACE}/hostile.md")
     expect(doc.get_by_text("After", exact=True)).to_be_visible()
