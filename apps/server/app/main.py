@@ -24,6 +24,7 @@ from pydantic import BaseModel, SecretStr
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from apps.server.app.capabilities import router as capabilities_router
+from apps.server.app.codex_login import CodexLogins, router as codex_login_router
 from apps.server.app.workspace_development import router as workspace_development_router
 from apps.server.app.workspace_processes import WorkspaceProcesses
 from apps.server.app.workspace_merge import merge_workspace
@@ -35,9 +36,15 @@ from apps.server.app.gate import router as gate_router
 from apps.server.app.workspace_import import router as workspace_import_router
 from apps.server.app.graph import build_graph
 from apps.server.app.usage_sync import sync_usage
-from apps.server.app.websocket import allowed_origins, build_adapter, router as chat_router
+from apps.server.app.websocket import (
+    CODEX_SOURCE_HOME,
+    allowed_origins,
+    build_adapter,
+    router as chat_router,
+)
 from packages.governance import audit
 from packages.governance.audit import run_audit_migrations
+from packages.governance.codex_accounts import CodexAccounts
 from packages.governance.secrets import SecretCipher, run_secret_migrations
 from packages.governance.session import GateRegistry
 from packages.memory.db import create_pool, run_migrations
@@ -57,6 +64,7 @@ from packages.observability.kimi_usage import fetch_rate_limits as fetch_kimi_li
 from packages.observability.ai_route_usage import fetch_rate_limits as fetch_ai_route_limits
 from packages.observability.limits import UsageTracker
 from packages.orchestrator.containers import containers_enabled, parse_ports, stop_workspace
+from packages.orchestrator.cooldown import shared as shared_cooldowns
 from packages.orchestrator.handoff import AGENTS
 from packages.observability.limits import windows_for
 from packages.orchestrator.models import model_catalog
@@ -117,6 +125,12 @@ from packages.observability.metrics import active_sessions, render
 from packages.observability.tracing import Tracer
 from packages.remote.discord_bridge import DiscordBridge, DiscordConfig
 from packages.remote.discord_client import DiscordAPI, DiscordGateway
+
+
+def codex_account_switched(tracker: UsageTracker) -> None:
+    """The previous account's limits and refusals do not describe the new one."""
+    tracker.forget_reported("codex")
+    shared_cooldowns().clear_agent("codex")
 
 
 def start_discord_bridge(gate_registry):
@@ -205,6 +219,15 @@ async def lifespan(app: FastAPI):
         # No Langfuse configuration means a no-op tracer, not a failure.
         app.state.tracer = Tracer.from_env()
         app.state.usage_tracker = UsageTracker()
+        codex_accounts = CodexAccounts()
+        if codex_accounts.exists():
+            # The stored snapshot could predate an account switch interrupted
+            # by shutdown. Read the selected account's own rollout on demand.
+            app.state.usage_tracker.forget_reported("codex")
+        app.state.codex_logins = CodexLogins(
+            codex_accounts, CODEX_SOURCE_HOME,
+            on_switch=lambda: codex_account_switched(app.state.usage_tracker),
+        )
         # One runner per conversation, outliving the browser tabs that watch it:
         # a turn takes minutes and must not die because someone opened another
         # workspace (apps/server/app/runners.py).
@@ -237,6 +260,7 @@ async def lifespan(app: FastAPI):
             # Every runner, with its CLI subprocesses and gate tokens, belongs to
             # this process: shutting down without closing them leaves orphans.
             await app.state.runners.close_all()
+            await app.state.codex_logins.close()
             await asyncio.gather(*tuple(app.state.message_checkpoints.restores.values()), return_exceptions=True)
             await app.state.workspace_processes.close()
 
@@ -248,6 +272,7 @@ app.include_router(chat_router)
 app.include_router(gate_router)
 app.include_router(workspace_import_router)
 app.include_router(capabilities_router)
+app.include_router(codex_login_router)
 app.include_router(workspace_files_router)
 app.include_router(workspace_development_router)
 app.include_router(message_checkpoints_router)
@@ -940,8 +965,12 @@ async def usage(request: Request) -> dict:
     answering anything."""
     tracker = request.app.state.usage_tracker
     allowed = set(enabled_agents())
+    codex_account = CodexAccounts().active()
     sources = {
-        "codex": read_codex_rate_limits,
+        "codex": (
+            (lambda: read_codex_rate_limits(codex_account.home))
+            if codex_account.managed else read_codex_rate_limits
+        ),
         "claude": fetch_claude_limits,
         "cursor": fetch_cursor_limits,
         "kimi": fetch_kimi_limits,
@@ -954,10 +983,16 @@ async def usage(request: Request) -> dict:
     # Together rather than one after another: four providers in series is four
     # round trips of waiting on the first poll after a restart.
     results = await asyncio.gather(
-        *(_reported_windows(agent, read) for agent, read in wanted)
+        *(
+            # The rollout reader already caches its parse by home and mtime.
+            # Avoid caching an old account's result under the provider name.
+            asyncio.to_thread(read) if agent == "codex" else _reported_windows(agent, read)
+            for agent, read in wanted
+        ),
+        return_exceptions=True,
     )
     for (agent, _), windows in zip(wanted, results):
-        if windows:
+        if isinstance(windows, dict) and windows and (agent != "codex" or codex_account.is_current()):
             with contextlib.suppress(Exception):
                 tracker.record_reported_windows(agent, windows)
     return {

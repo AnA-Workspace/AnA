@@ -17,6 +17,7 @@ import { UsageBudgetEditor } from "@/components/usage-budget-editor";
 import { CapabilityPanel } from "@/components/capability-panel";
 import { GovernanceMode } from "@/components/governance-mode";
 import { AgentSwitches } from "@/components/agent-switches";
+import { CodexAccountSettings } from "@/components/codex-account-settings";
 
 
 export default function SettingsPage() {
@@ -99,10 +100,11 @@ export default function SettingsPage() {
           <RoutingEditor />
         </TabsContent>
 
-        <TabsContent value="agents">
+        <TabsContent value="agents" className="space-y-8">
           {/* Its own save, like the permissions switch: which CLIs exist at
               all decides where the next turn goes. */}
           <AgentSwitches />
+          <CodexAccountSettings />
         </TabsContent>
 
         <TabsContent value="prompt">

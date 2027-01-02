@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ChevronDownIcon, ChevronRightIcon, FolderIcon, GitBranchIcon, GitCommitHorizontalIcon, RefreshCwIcon, PlusIcon, MoreHorizontalIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, FolderIcon, GitBranchIcon, GitCommitHorizontalIcon, RefreshCwIcon, PlusIcon } from "lucide-react";
+import { ExplorerFileMenu, isDismissingFileMenu } from "@/components/explorer-file-menu";
 import { GitGraph } from "@/components/git-graph";
 import { WorkspaceAction } from "@/components/workbench-controls";
 import { ButtonGroup } from "@/components/ui/button-group";
@@ -106,8 +107,9 @@ function GitHistory({ workspaceId, revision, git }: {
   </div>;
 }
 
-function Folder({ workspaceId, listing, depth = 0, revision, onOpenFile, entry, expanded, toggleFolder, onFileMenu }: {
-  onFileMenu: (entry: WorkspaceFileEntry) => void;
+function Folder({ workspaceId, listing, depth = 0, revision, onOpenFile, entry, expanded, toggleFolder, menuPath, dropTarget }: {
+  menuPath: string | null;
+  dropTarget: string | null;
   workspaceId: string;
   listing?: WorkspaceFileListing;
   depth?: number;
@@ -136,8 +138,9 @@ function Folder({ workspaceId, listing, depth = 0, revision, onOpenFile, entry, 
   const entries = (entry ? children : listing)?.entries;
   const ignored = entry?.git_status === "!!";
   const status = gitLabel(entry?.git_status ?? null);
-  return <div className="min-w-0 overflow-hidden">
-    {entry && <button type="button" onClick={() => toggleFolder(entry.path)} aria-expanded={open} data-folder-path={entry.path} title={fileTitle(entry)}
+  return <div data-drop-folder={path ?? ""} data-drop-active={path && dropTarget === path ? "" : undefined}
+    className={cn("min-w-0 overflow-hidden", path && dropTarget === path && "rounded-md outline-2 -outline-offset-2 outline-ring")}>
+    {entry && <button type="button" onClick={() => toggleFolder(entry.path)} aria-expanded={open} title={fileTitle(entry)}
       className={cn("workbench-touch flex h-8 w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-left text-[13px] hover:bg-accent", ignored && "text-muted-foreground/60")}
       style={{ paddingLeft: `${Math.min(depth, 10) * 14}px` }}>
       {open ? <ChevronDownIcon className="size-3 shrink-0" /> : <ChevronRightIcon className="size-3 shrink-0" />}
@@ -151,11 +154,19 @@ function Folder({ workspaceId, listing, depth = 0, revision, onOpenFile, entry, 
       {entries?.length === 0 && <p className="px-4 py-2 text-xs text-muted-foreground">빈 폴더</p>}
       {entries?.map((child) => {
         if (child.directory) return <Folder key={child.path} workspaceId={workspaceId} depth={depth + 1}
-          revision={revision} onOpenFile={onOpenFile} entry={child} expanded={expanded} toggleFolder={toggleFolder} onFileMenu={onFileMenu} />;
+          revision={revision} onOpenFile={onOpenFile} entry={child} expanded={expanded} toggleFolder={toggleFolder} menuPath={menuPath} dropTarget={dropTarget} />;
         const status = gitLabel(child.git_status);
-        return <div key={child.path} className="flex min-w-0 items-center" onContextMenu={(event) => { event.preventDefault(); onFileMenu(child); }}>
-        <button type="button" draggable
-          onKeyDown={(event) => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); onFileMenu(child); } }}
+        return <button key={child.path} type="button" draggable data-file-path={child.path}
+          // A touch drag would start on the same long press that opens the menu.
+          onPointerDown={(event) => { event.currentTarget.draggable = event.pointerType !== "touch"; }}
+          onKeyDown={(event) => {
+            if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+            event.preventDefault();
+            const box = event.currentTarget.getBoundingClientRect();
+            event.currentTarget.dispatchEvent(new MouseEvent("contextmenu", {
+              bubbles: true, cancelable: true, clientX: box.left + 24, clientY: box.bottom,
+            }));
+          }}
           onDragStart={(event) => {
             event.dataTransfer.setData(fileDragType(workspaceId), child.path);
             event.dataTransfer.effectAllowed = "copyMove";
@@ -164,17 +175,21 @@ function Folder({ workspaceId, listing, depth = 0, revision, onOpenFile, entry, 
           onDragEnd={endFileDrag}
           onClick={() => { openTab(fileHref(workspaceId, child.path), { title: child.name, detail: child.path }); onOpenFile(); }}
           title={fileTitle(child)}
-          className={cn("workbench-touch flex h-8 flex-1 min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-left text-[13px] hover:bg-accent",
-            activeHref === fileHref(workspaceId, child.path) && "bg-accent",
+          className={cn("workbench-touch flex h-8 w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-left text-[13px] hover:bg-accent",
+            (activeHref === fileHref(workspaceId, child.path) || menuPath === child.path) && "bg-accent",
             child.git_status === "!!" && "text-muted-foreground/60")}
           style={{ paddingLeft: `${Math.min(depth + 1, 11) * 14 + 12}px` }}>
           <FileTypeIcon name={child.name} className={child.git_status === "!!" ? "grayscale opacity-50" : undefined} />
           <span className={cn("min-w-0 flex-1 truncate", status?.tone)}>{child.name}</span>
           <GitBadge entry={child} />
-        </button><WorkspaceAction caption={`${child.path} 파일 메뉴`} variant="ghost" size="icon-sm" onClick={() => onFileMenu(child)}><MoreHorizontalIcon /></WorkspaceAction></div>;
+        </button>;
       })}
     </>}
   </div>;
+}
+
+function parentFolder(path: string) {
+  return path.slice(0, Math.max(path.lastIndexOf("/"), 0));
 }
 
 function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggleFolder }: {
@@ -189,8 +204,10 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
   const tabs = useTabs();
-  const [dialog, setDialog] = useState<"add" | "menu" | "rename" | "delete" | null>(null);
-  const [selected, setSelected] = useState<WorkspaceFileEntry>();
+  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | null>(null);
+  const [selected, setSelected] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const row = useRef<HTMLElement>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -254,7 +271,7 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
       // Do not navigate a workspace that was switched while the request was pending.
       tabs.changeFile(href, destination ? fileHref(workspaceId, destination) : undefined);
       if (alive.current) {
-        setDialog(null); setNotice(destination ? `${destination}(으)로 이동했습니다.` : `${path} 삭제 완료`);
+        setDialog(null); setNotice(destination ? "" : `${path} 삭제 완료`);
       }
       publishWorkspaceChange({ files: workspaceId });
     } catch (cause) { if (alive.current) { setFailures([`${path}: ${problem(cause)}`]); setNotice(""); } }
@@ -268,10 +285,12 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
     const host = windows.find(host => host && host.location.pathname === pathname && host.document.querySelector('.prompt-bar__field'));
     if (!host) { setFailures(["현재 작업 공간의 대화 탭을 먼저 열어 주세요."]); return; }
     host.dispatchEvent(new CustomEvent("ana:attach-explorer-file", { detail: { workspaceId, path } }));
-    setDialog(null); setNotice(`${path} 대화 첨부 완료`);
+    setNotice(`${path} 대화 첨부 완료`);
   }
-  function dropFolder(element: EventTarget) {
-    return element instanceof Element ? element.closest<HTMLElement>("[data-folder-path]")?.dataset.folderPath ?? "" : "";
+  /** The folder a drop lands in: the innermost folder group around the pointer, or the root. */
+  function dropFolder(target: EventTarget) {
+    const element = target instanceof Element ? target : (target as Node).parentElement;
+    return element?.closest<HTMLElement>("[data-drop-folder]")?.dataset.dropFolder ?? "";
   }
   const lastRefresh = useRef(0);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
@@ -318,7 +337,7 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
         <TabsTrigger value="git" className="workbench-touch z-10 gap-1.5 px-2.5 text-[13px] after:hidden"><GitCommitHorizontalIcon />Git 이력</TabsTrigger>
         <SlidingTabsIndicator className="pointer-events-none absolute top-[var(--active-tab-top)] left-0 h-[var(--active-tab-height)] w-[var(--active-tab-width)] translate-x-[var(--active-tab-left)] rounded-md border bg-card motion-safe:transition-[translate,width] motion-safe:duration-200" />
       </TabsList>
-      <div className="flex shrink-0">{view === "files" && <WorkspaceAction caption="파일 추가" variant="ghost" size="icon-sm" disabled={busy} onClick={() => { setName(""); setFailures([]); setDialog("add"); }}><PlusIcon /></WorkspaceAction>}
+      <div className="flex shrink-0">{view === "files" && <WorkspaceAction caption="파일 추가" variant="ghost" size="icon-sm" disabled={busy} onClick={() => { row.current = null; setName(""); setFailures([]); setDialog("add"); }}><PlusIcon /></WorkspaceAction>}
       <WorkspaceAction caption="탐색기 새로고침" variant="ghost" size="icon-sm" onClick={refresh}><RefreshCwIcon /></WorkspaceAction></div>
     </div>
     {listing?.git && <div className="flex shrink-0 flex-col gap-1 border-b bg-muted/25 px-3 py-2.5">
@@ -333,40 +352,37 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
     {notice && <p role="status" className="break-words px-3 py-2 text-xs">{notice}</p>}
     {failures.length > 0 && !dialog && <div role="alert" className="break-words px-3 py-2 text-xs text-destructive">{failures.map((error, i) => <p key={i}>{error}</p>)}</div>}
     <Dialog open={dialog !== null} onOpenChange={(open) => { if (!open && !busy) setDialog(null); }}>
-      <DialogContent showCloseButton={false} className={dialog === null ? "hidden!" : undefined}>
-        <DialogTitle>{dialog === "add" ? "파일 추가" : dialog === "rename" ? "이름 변경" : dialog === "delete" ? "파일 삭제" : "파일 메뉴"}</DialogTitle>
-        {selected && dialog !== "add" && <p className="break-all text-sm">{selected.path}</p>}
-        {dialog === "menu" && <div className="flex flex-col gap-2">
-          <Button variant="outline" onClick={() => { setName(selected!.path); setDialog("rename"); }}>이름 변경</Button>
-          <Button variant="outline" onClick={() => attach(selected!.path)}>대화에 올리기</Button>
-          <Button variant="outline" onClick={() => setDialog("delete")}>삭제</Button>
-        </div>}
+      <DialogContent showCloseButton={false} finalFocus={() => row.current?.isConnected ? row.current : true} className={dialog === null ? "hidden!" : undefined}>
+        <DialogTitle>{dialog === "add" ? "파일 추가" : dialog === "rename" ? "이름 변경" : "파일 삭제"}</DialogTitle>
+        {selected && dialog !== "add" && <p className="break-all text-sm">{selected}</p>}
         {(dialog === "add" || dialog === "rename") && <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault();
           if (!isWorkspaceRelativePath(name)) { setFailures(["파일 이름 또는 기존 폴더를 포함한 상대 경로를 입력해 주세요."]); return; }
           if (dialog === "add") {
             const parts = name.split("/"); const filename = parts.pop()!;
             void upload([new File([], filename)], parts.join("/"));
-          } else void mutate(selected!.path, name);
+          } else void mutate(selected, name);
         }}>
           <label className="space-y-1 block"><span>파일 경로</span><Input autoFocus required value={name} disabled={busy} onChange={event => setName(event.target.value)} placeholder="src/example.ts" /></label>
           <p className="text-xs text-muted-foreground">기존 폴더 안에 추가할 수 있습니다. 같은 경로는 덮어쓰지 않습니다.</p>
           <Button type="submit" disabled={busy || !name}>{dialog === "add" ? "빈 파일 만들기" : "변경"}</Button>
         </form>}
         {dialog === "add" && <Button variant="outline" disabled={busy} onClick={() => input.current?.click()}>파일 선택…</Button>}
-        {dialog === "delete" && <><p>이 파일을 영구 삭제합니다. 되돌릴 수 없습니다.</p><Button variant="destructive" disabled={busy} onClick={() => void mutate(selected!.path)}>영구 삭제</Button></>}
+        {dialog === "delete" && <><p>이 파일을 영구 삭제합니다. 되돌릴 수 없습니다.</p><Button variant="destructive" disabled={busy} onClick={() => void mutate(selected)}>영구 삭제</Button></>}
         {failures.length > 0 && <div role="alert" className="break-words text-xs text-destructive">{failures.map((error, i) => <p key={i}>{error}</p>)}</div>}
         <DialogClose render={<Button variant="ghost" disabled={busy} />}>취소</DialogClose>
       </DialogContent>
     </Dialog>
-    <TabsContent value="files" aria-label="파일 영역" className={cn("min-h-0 overflow-auto", target !== null && "outline-2 -outline-offset-2 outline-ring")}
+    <TabsContent value="files" aria-label="파일 영역" data-drop-active={target === "" ? "" : undefined} className={cn("min-h-0 overflow-auto", target === "" && "outline-solid outline-2 -outline-offset-2 outline-ring")}
       onDragOver={(event) => {
         const internal = event.dataTransfer.types.includes(fileDragType(workspaceId)) && activeFileDrag(workspaceId);
-        if (!internal && !event.dataTransfer.types.includes("Files")) return;
+        if (!internal && !event.dataTransfer.types.includes("Files")) { setTarget(null); return; }
         event.preventDefault(); event.stopPropagation();
-        if (busy) { event.dataTransfer.dropEffect = "none"; return; }
+        const folder = dropFolder(event.target);
+        // Moving a file into the folder it is already in would do nothing.
+        if (busy || (internal && folder === parentFolder(internal))) { event.dataTransfer.dropEffect = "none"; setTarget(null); return; }
         event.dataTransfer.dropEffect = internal ? "move" : "copy";
-        setTarget(dropFolder(event.target));
+        setTarget(folder);
       }}
       onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setTarget(null); }}
       onDrop={(event) => {
@@ -385,10 +401,17 @@ function Explorer({ workspaceId, view, onViewChange, onOpenFile, expanded, toggl
           void upload(Array.from(event.dataTransfer.files), folder);
         }
       }}>
-      {target !== null && <p role="status" className="sticky top-0 bg-sidebar px-3 py-2 text-xs">대상: {target || "루트"}</p>}
       {view === "files" && (listing || !error) &&
-        <div className="px-1.5 py-2"><Folder workspaceId={workspaceId} listing={listing} revision={revision}
-          onOpenFile={onOpenFile} expanded={expanded} toggleFolder={toggleFolder} onFileMenu={(entry) => { setSelected(entry); setFailures([]); setDialog("menu"); }} /></div>}
+        <ExplorerFileMenu open={menuOpen} path={selected} row={row}
+          onOpen={(path, element) => { row.current = element; setSelected(path); setMenuOpen(true); }}
+          onClose={() => setMenuOpen(false)}
+          onRename={() => { setName(selected); setFailures([]); setDialog("rename"); }}
+          onAttach={() => { setFailures([]); attach(selected); }}
+          onDelete={() => { setFailures([]); setDialog("delete"); }}>
+          <div className="px-1.5 py-2"><Folder workspaceId={workspaceId} listing={listing} revision={revision}
+            onOpenFile={onOpenFile} expanded={expanded} toggleFolder={toggleFolder}
+            menuPath={menuOpen ? selected : null} dropTarget={target} /></div>
+        </ExplorerFileMenu>}
     </TabsContent>
     <TabsContent value="git" className="flex min-h-0 flex-col data-[hidden]:hidden">
       {view === "git" && listing?.git && <RemoteActions key={workspaceId} workspaceId={workspaceId} />}
@@ -428,7 +451,13 @@ export function WorkspaceFilesSidebar({ workspaceId, open, docked, view, onViewC
       {explorer}
     </aside>
   ) : (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={(next, details) => {
+      // Dismissing the file menu must not take the explorer with it.
+      if (!next && isDismissingFileMenu()) {
+        details.cancel();
+        details.allowPropagation();
+      } else onOpenChange(next);
+    }}>
       <SheetContent className="w-[min(90vw,24rem)]! min-w-0 gap-0 overflow-hidden bg-sidebar p-0 text-sidebar-foreground">
         <SheetTitle className="border-b px-4 py-4">프로젝트 탐색기</SheetTitle>
         {explorer}

@@ -129,37 +129,73 @@ def saved_order(page):
     return page.evaluate("key => JSON.parse(localStorage.getItem(key) || 'null')", KEY)
 
 
-def handle(page, name):
-    return page.get_by_role("button", name=f"{name} 순서 변경")
+def project(page, name):
+    """The project's own name button, which opens its conversation."""
+    return page.locator(f'[data-project-row="{name}"] [data-sidebar="menu-button"]')
 
 
-def drag_to_row(page, source, target, before=True):
-    """Real HTML5 drag from the reorder handle to the top or bottom half of a row."""
+def grab_point(page, name, part):
+    """A point on the project's name, its icon, or the blank space after the name."""
+    row = page.locator(f'[data-project-row="{name}"]')
+    if part == "icon":
+        box = row.locator("[data-project-icon]").bounding_box()
+    else:
+        box = project(page, name).locator("span").bounding_box()
+    y = box["y"] + box["height"] / 2
+    if part != "blank":
+        return box["x"] + box["width"] / 2, y
+    button = project(page, name).bounding_box()
+    x = button["x"] + button["width"] - 45
+    text_end = project(page, name).locator("span").evaluate(
+        "el => { const r = document.createRange(); r.selectNodeContents(el); return r.getBoundingClientRect().right }")
+    assert x > text_end + 5, "the blank grab point must be past the name"
+    return x, y
+
+
+def drag_to_row(page, source, target, before=True, part="name"):
+    """Real HTML5 mouse drag from part of a row to the top or bottom half of another."""
+    page.mouse.move(*grab_point(page, source, part))
+    page.mouse.down()
     box = page.locator(f'[data-project-row="{target}"]').bounding_box()
-    handle(page, source).drag_to(
-        page.locator(f'[data-project-row="{target}"]'),
-        target_position={"x": 60, "y": 3 if before else box["height"] - 3},
-    )
+    x, y = box["x"] + 60, box["y"] + (3 if before else box["height"] - 3)
+    page.mouse.move(x, y, steps=8)
+    page.mouse.move(x + 2, y)
+    page.mouse.up()
+    expect(page.locator("[data-dragging], [data-drag-over]")).to_have_count(0)
 
 
 def drag_with_feedback(page, source, target):
     """Hold a real drag over a row and return the feedback attribute before drop."""
-    source_box = handle(page, source).bounding_box()
-    target_box = page.locator(f'[data-project-row="{target}"]').bounding_box()
-    x = source_box["x"] + source_box["width"] / 2
-    y = source_box["y"] + source_box["height"] / 2
-    page.mouse.move(x, y)
+    page.mouse.move(*grab_point(page, source, "name"))
     page.mouse.down()
+    target_box = page.locator(f'[data-project-row="{target}"]').bounding_box()
     tx = target_box["x"] + 60
     ty = target_box["y"] + 3
     page.mouse.move(tx, ty, steps=8)
     page.mouse.move(tx + 2, ty)
     hint = page.locator(f'[data-project-row="{target}"]').get_attribute("data-drag-over")
     dragging = page.locator(f'[data-project-row="{source}"]').get_attribute("data-dragging")
+    line = page.locator(f'[data-project-drop="{target}"]').evaluate(
+        "el => { const s = getComputedStyle(el, '::before'); return [s.height, s.backgroundColor] }")
+    assert line[0] == "2px" and line[1] not in ("rgba(0, 0, 0, 0)", "transparent"), line
+    shot(page, "drag-feedback")
     page.mouse.move(tx + 2, target_box["y"] + target_box["height"] - 3, steps=3)
     hint_after = page.locator(f'[data-project-row="{target}"]').get_attribute("data-drag-over")
+    page.keyboard.press("Escape")
     page.mouse.up()
     return hint, hint_after, dragging
+
+
+def touch(cdp, kind, point=None):
+    cdp.send("Input.dispatchTouchEvent", {
+        "type": kind, "touchPoints": [{"x": point[0], "y": point[1]}] if point else []})
+
+
+def long_press(page, cdp, name):
+    point = grab_point(page, name, "name")
+    touch(cdp, "touchStart", point)
+    expect(page.locator(f'[data-project-row="{name}"]')).to_have_attribute("data-dragging", "true")
+    return point
 
 
 def test_desktop_drag_keyboard_archive_and_reload():
@@ -174,7 +210,15 @@ def test_desktop_drag_keyboard_archive_and_reload():
         # Drop feedback follows the pointer (before / after) and the source is marked.
         hint, hint_after, dragging = drag_with_feedback(page, "Delta", "Alpha")
         assert (hint, hint_after, dragging) == ("before", "after", "true"), (hint, hint_after, dragging)
-        expect(page.locator('[data-drag-over]')).to_have_count(0)
+        expect(page.locator("[data-dragging], [data-drag-over]")).to_have_count(0)
+        assert row_ids(page) == ACTIVE and saved_order(page) is None, "Escape must cancel the drag"
+
+        # No dedicated grip; branch rows and action buttons are not drag sources.
+        expect(page.locator("[data-project-handle], .lucide-grip-vertical")).to_have_count(0)
+        expect(page.locator("[data-project-drop] [draggable=true]")).to_have_count(len(ACTIVE))
+        for name in ("Alpha/feature-x", "Alpha/feature-x 설정", "Bravo 설정"):
+            assert page.get_by_role("button", name=name, exact=True).evaluate(
+                "el => !el.closest('[draggable=true]')"), name
 
         drag_to_row(page, "Delta", "Alpha", before=True)
         expect(page.locator('[data-project-group="active"]')).to_have_count(len(ACTIVE))
@@ -184,30 +228,45 @@ def test_desktop_drag_keyboard_archive_and_reload():
         assert page.url.endswith("/Alpha"), "reordering must not navigate"
         shot(page, "desktop-light-dragged")
 
+        # The icon and the blank space after the name move the row too.
+        drag_to_row(page, "Echo", "Bravo", before=True, part="blank")
+        assert row_ids(page)[:5] == ["Delta", "Alpha", "Echo", "Bravo", "Charlie"], row_ids(page)
+        drag_to_row(page, "Echo", "Charlie", before=False, part="icon")
+        assert row_ids(page) == expected, row_ids(page)
+        assert page.url.endswith("/Alpha"), "reordering must not navigate"
+
+        # A drop on an expanded project's branches lands after the whole project.
+        page.mouse.move(*grab_point(page, "Golf", "name"))
+        page.mouse.down()
+        branch = page.get_by_role("button", name="Alpha/feature-y", exact=True).bounding_box()
+        page.mouse.move(branch["x"] + 40, branch["y"] + 10, steps=8)
+        page.mouse.move(branch["x"] + 42, branch["y"] + 10)
+        page.mouse.up()
+        assert row_ids(page)[:4] == ["Delta", "Alpha", "Golf", "Bravo"], row_ids(page)
+        drag_to_row(page, "Golf", "Foxtrot", before=False)
+        assert row_ids(page) == expected, row_ids(page)
+
         # Reload from browser storage, branches still grouped under their project.
         page.reload()
         expect(page.get_by_role("textbox", name="메시지 입력")).to_be_visible()
         wait_rows(page, len(ACTIVE))
         assert row_ids(page) == expected, row_ids(page)
 
-        # Keyboard: arrow keys on the handle, plus Enter-activated move buttons.
-        h = handle(page, "India")
-        h.focus()
+        # Keyboard: Alt+arrows on the focused project; plain arrows do nothing.
+        item = project(page, "India")
+        item.focus()
         page.keyboard.press("ArrowUp")
-        page.keyboard.press("ArrowUp")
+        assert row_ids(page) == expected, row_ids(page)
+        page.keyboard.press("Alt+ArrowUp")
+        page.keyboard.press("Alt+ArrowUp")
         assert row_ids(page)[-3:] == ["India", "Golf", "Hotel"], row_ids(page)
         expect(page.locator("[data-order-notice]")).to_contain_text("India 7번째로 이동했습니다")
-        expect(h).to_be_focused()
-        page.keyboard.press("Enter")
-        expect(h).to_have_attribute("aria-pressed", "true")
-        expect(page.get_by_role("button", name="India 위로")).to_be_enabled()
-        expect(page.get_by_role("button", name="India 아래로")).to_be_enabled()
-        page.get_by_role("button", name="India 아래로").click()
+        expect(item).to_be_focused()
+        expect(item).to_have_attribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown")
+        page.keyboard.press("Alt+ArrowDown")
         assert row_ids(page)[-3:] == ["Golf", "India", "Hotel"], row_ids(page)
-        page.keyboard.press("Escape")
-        expect(h).to_have_attribute("aria-pressed", "false")
-        expect(h).to_be_focused()
-        expect(page.get_by_role("button", name="India 아래로")).to_have_count(0)
+        expect(item).to_be_focused()
+        assert page.url.endswith("/Alpha"), "keyboard reordering must not navigate"
         expected = expected[:-3] + ["Golf", "India", "Hotel"]
         shot(page, "desktop-light-keyboard")
 
@@ -231,6 +290,20 @@ def test_desktop_drag_keyboard_archive_and_reload():
         expect(page.get_by_role("button", name="Alpha/feature-x", exact=True)).to_have_attribute("aria-current", "page")
         page.get_by_role("button", name="Alpha", exact=True).click()
         expect(page).to_have_url(re.compile(r"/Alpha$"))
+        # A plain click still opens a project, and Enter does the same.
+        project(page, "Bravo").click()
+        expect(page).to_have_url(re.compile(r"/Bravo$"))
+        project(page, "Alpha").focus()
+        page.keyboard.press("Enter")
+        expect(page).to_have_url(re.compile(r"/Alpha$"))
+        page.get_by_role("button", name="Bravo 브랜치").click()
+        expect(page).to_have_url(re.compile(r"/Alpha$"))
+        page.locator('[data-project-row="Bravo"]').hover()
+        page.get_by_role("button", name="Bravo 설정", exact=True).click()
+        expect(page.get_by_role("dialog", name="워크스페이스 설정")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("dialog")).to_have_count(0)
+        assert row_ids(page) == expected, row_ids(page)
         page.get_by_role("link", name="설정").click()
         expect(page).to_have_url(re.compile(r"/settings$"))
         routing = page.get_by_role("group", name="라우팅 단계 선택")
@@ -255,9 +328,9 @@ def test_desktop_dark_filter_and_lifecycle():
         expect(page).to_have_url(re.compile(r"/Alpha$"))
         search.fill("")
         full = row_ids(page)
-        assert [project for project in full if project in shown][:2] == ["Delta", "Alpha"], full
-        for project in set(ACTIVE) - set(shown):
-            assert full.index(project) == ACTIVE.index(project), full
+        assert [name for name in full if name in shown][:2] == ["Delta", "Alpha"], full
+        for name in set(ACTIVE) - set(shown):
+            assert full.index(name) == ACTIVE.index(name), full
         shot(page, "desktop-dark-filtered")
 
         # Add a new project and remove an existing one between loads.
@@ -267,8 +340,8 @@ def test_desktop_dark_filter_and_lifecycle():
         expect(page.get_by_role("textbox", name="메시지 입력")).to_be_visible()
         wait_rows(page, len(ACTIVE))
         assert row_ids(page) == full[:full.index("Bravo")] + full[full.index("Bravo") + 1:] + ["Juliet"], row_ids(page)
-        handle(page, "Juliet").focus()
-        page.keyboard.press("ArrowUp")
+        project(page, "Juliet").focus()
+        page.keyboard.press("Alt+ArrowUp")
         assert "Bravo" not in saved_order(page)
         assert "Juliet" in saved_order(page)
         assert state["errors"] == [], state["errors"]
@@ -281,8 +354,8 @@ def test_storage_unavailable():
         browser = p.chromium.launch(executable_path=os.environ.get("ANA_TEST_CHROMIUM"))
         page, state = open_page(browser, 1280, 800, "light", broken_storage=True)
         assert row_ids(page) == ACTIVE
-        handle(page, "Charlie").focus()
-        page.keyboard.press("ArrowDown")
+        project(page, "Charlie").focus()
+        page.keyboard.press("Alt+ArrowDown")
         assert row_ids(page)[2:4] == ["Delta", "Charlie"], row_ids(page)
         expect(page.locator("[data-order-notice]")).to_contain_text("이 브라우저에 순서를 저장할 수 없습니다")
         assert state["errors"] == [], state["errors"]
@@ -300,25 +373,62 @@ def test_mobile_touch_controls():
             sidebar = page.locator("[data-slot=sidebar][data-mobile=true]")
             expect(sidebar).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            h = handle(page, "Charlie")
-            expect(h).to_be_visible()
-            h.tap()
-            expect(h).to_have_attribute("aria-pressed", "true")
+            cdp = page.context.new_cdp_session(page)
+            expect(page.locator("[data-project-handle], .lucide-grip-vertical")).to_have_count(0)
+
+            # Long press, then slide: the row moves and the list does not scroll.
+            x, y = long_press(page, cdp, "Delta")
+            box = page.locator('[data-project-row="Bravo"]').bounding_box()
+            scroller = sidebar.locator("[data-sidebar=content]")
+            scrolled = scroller.evaluate("el => el.scrollTop")
+            for step in range(1, 7):
+                touch(cdp, "touchMove", (x, y + (box["y"] + 4 - y) * step / 6))
+            expect(page.locator('[data-project-row="Bravo"]')).to_have_attribute("data-drag-over", "before")
+            shot(page, f"{name}-touch-drag")
+            touch(cdp, "touchEnd")
+            assert row_ids(page)[:4] == ["Alpha", "Delta", "Bravo", "Charlie"], row_ids(page)
+            expect(page.locator("[data-dragging], [data-drag-over]")).to_have_count(0)
+            assert scroller.evaluate("el => el.scrollTop") == scrolled
+            assert page.url.endswith("/Alpha"), "a touch drag must not navigate"
+
+            # A quick swipe is a scroll, never a reorder.
+            before = row_ids(page)
+            x, y = grab_point(page, "Charlie", "name")
+            touch(cdp, "touchStart", (x, y))
+            for step in range(1, 7):
+                touch(cdp, "touchMove", (x, y - 15 * step))
+            touch(cdp, "touchEnd")
+            page.wait_for_timeout(500)
+            assert row_ids(page) == before, row_ids(page)
+            expect(page.locator("[data-dragging]")).to_have_count(0)
+            assert page.url.endswith("/Alpha")
+
+            # Long press and release in place: large move buttons.
+            project(page, "Charlie").scroll_into_view_if_needed()
+            page.wait_for_timeout(300)
+            long_press(page, cdp, "Charlie")
+            touch(cdp, "touchEnd")
             down = page.get_by_role("button", name="Charlie 아래로")
             expect(down).to_be_visible()
             assert down.bounding_box()["height"] >= 44, down.bounding_box()
             assert page.get_by_role("button", name="Charlie 위로").bounding_box()["height"] >= 44
             assert page.get_by_text("Charlie", exact=True).evaluate("el => el.scrollWidth <= el.clientWidth")
-            assert page.url.endswith("/Alpha"), "tapping the reorder handle must not navigate"
+            assert page.url.endswith("/Alpha"), "a long press must not navigate"
             down.tap()
-            assert row_ids(page)[2:4] == ["Delta", "Charlie"], row_ids(page)
+            assert row_ids(page)[:5] == ["Alpha", "Delta", "Bravo", "Echo", "Charlie"], row_ids(page)
             expect(page).to_have_url(re.compile(r"/Alpha$"))
             expect(sidebar).to_be_visible()
             expect(page.get_by_role("region", name="사용량", exact=True)).to_be_visible()
             shot(page, name)
+            page.get_by_role("button", name="완료", exact=True).tap()
+            expect(down).to_have_count(0)
+            expect(project(page, "Charlie")).to_be_focused()
+            project(page, "Bravo").tap()
+            expect(page).to_have_url(re.compile(r"/Bravo$"))
+            expect(sidebar).to_have_count(0)
             assert state["errors"] == [], state["errors"]
             page.context.close()
-            print(f"PASS {name} handle, touch controls and usage footer")
+            print(f"PASS {name} long-press drag, swipe, move buttons, tap navigation and usage footer")
 
 
 if __name__ == "__main__":

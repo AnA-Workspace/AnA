@@ -30,7 +30,7 @@ const AGENT_ICON: Record<string, (props: { className?: string }) => React.ReactE
  *  decision rather than a workaround for a CLI that was never set up. */
 const AGENT_NOTE: Record<string, string> = {
   claude: "Claude Pro 구독 로그인",
-  codex: "~/.codex 로그인 · 기본 에이전트",
+  codex: "ChatGPT 로그인 · 기본 에이전트",
   kimi: "~/.kimi-code 로그인",
   tapie: "AI_ROUTE_API_KEY · AI Route",
   cursor: "~/.config/cursor 로그인",
