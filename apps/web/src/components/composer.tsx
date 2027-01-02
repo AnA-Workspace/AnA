@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref, type SetStateAction } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type SetStateAction } from "react";
 import { Attachment01Icon } from "@hugeicons/core-free-icons";
 import { FileIcon, QuoteIcon, XIcon } from "lucide-react";
 import Link from "next/link";
@@ -12,7 +12,9 @@ import { AGENTS, AGENT_LABELS, type AgentChoice } from "@/components/ui/agent-to
 import { useWorkspacePaths } from "@/hooks/use-workspace-paths";
 import { COMPOSER_ROUTING_CHANGED, fetchComposerRouting, type ComposerRouting, type ConversationContext } from "@/lib/api";
 import { readChatDraft, subscribeStagedChatDraft, writeChatDraft } from "@/lib/chat-draft";
+import { cn } from "@/lib/utils";
 
+const PROMPT_RADIUS = 22;
 const FILE_SOURCES = [{
   key: "files", name: "파일 경로 삽입", description: "워크스페이스 파일 검색",
   icon: Attachment01Icon, attach: true,
@@ -59,7 +61,7 @@ function isAgentChoice(agent: string | undefined): agent is AgentChoice {
 
 export function Composer({
   ref, sessionId, workspaceId, preferredAgent, connectionVersion, onRoutingTier, onSubmit,
-  onCancel, streaming, connected, placeholder, context,
+  onCancel, streaming, connected, placeholder, context, pending,
 }: {
   ref?: Ref<ComposerHandle>;
   sessionId: string;
@@ -74,6 +76,8 @@ export function Composer({
   connected: boolean;
   placeholder: string;
   context: ConversationContext | null;
+  /** Requests waiting for the current turn, shown above the quote. */
+  pending?: ReactNode;
 }) {
   const [value, setValue] = useState(() => readChatDraft(sessionId));
   const [quote, setQuote] = useState<{ text: string } | null>(null);
@@ -229,9 +233,14 @@ export function Composer({
     }
   };
 
+  const hasPanel = Boolean(pending || quote);
+
   return (
-    <div className="conversation-column shrink-0 pb-[max(0.875rem,env(safe-area-inset-bottom))] pt-3">
-      <div className="relative">
+    // With a panel the column may shrink, so a short pane scrolls the panel
+    // instead of pushing the input off screen. pt-11 keeps the meter in view.
+    <div className={cn("conversation-column flex flex-col pb-[max(0.875rem,env(safe-area-inset-bottom))]",
+      hasPanel ? "min-h-0" : "shrink-0", hasPanel && context ? "pt-11" : "pt-3")}>
+      <div className={cn("relative flex flex-col", hasPanel && "min-h-0")}>
         {context && (
           <ContextMeter
             title="대화 컨텍스트 예산"
@@ -250,23 +259,36 @@ export function Composer({
             className="absolute bottom-full right-0 z-10 bg-background/95"
           />
         )}
-        {quote && (
-          <figure aria-label="답변 인용" className="mb-2 flex min-w-0 items-start gap-2 rounded-lg border bg-muted px-3 py-1.5">
-            <QuoteIcon aria-hidden="true" className="mt-2 size-4 shrink-0 text-muted-foreground" />
-            <blockquote tabIndex={0} className="max-h-[min(6rem,20dvh)] min-w-0 flex-1 overflow-auto py-1.5 text-sm whitespace-pre-wrap wrap-anywhere">
-              {quote.text}
-            </blockquote>
-            <Button type="button" size="icon" variant="ghost" className="size-11 shrink-0" aria-label="인용 제거"
-              onClick={() => {
-                setQuote(null);
-                textareaRef.current?.focus({ preventScroll: true });
-              }}>
-              <XIcon aria-hidden="true" />
-            </Button>
-          </figure>
+        {hasPanel && (
+          <div data-slot="composer-panel" className="relative z-10 flex min-h-0 flex-col border border-b-0 bg-muted"
+            style={{
+              borderRadius: `${PROMPT_RADIUS}px ${PROMPT_RADIUS}px 0 0`,
+              marginBottom: -PROMPT_RADIUS,
+              paddingBottom: PROMPT_RADIUS,
+            }}>
+            <div className="min-h-0 divide-y overflow-y-auto px-4 py-1">
+              {pending}
+              {quote && (
+                <figure aria-label="답변 인용" className="flex min-w-0 items-start gap-2 py-1">
+                  <QuoteIcon aria-hidden="true" className="mt-3.5 size-4 shrink-0 text-muted-foreground" />
+                  <blockquote tabIndex={0} className="my-1 max-h-[min(6rem,20dvh)] min-w-0 flex-1 overflow-auto py-1.5 text-sm whitespace-pre-wrap wrap-anywhere">
+                    {quote.text}
+                  </blockquote>
+                  <Button type="button" size="icon" variant="ghost" className="-mr-2 size-11 shrink-0" aria-label="인용 제거"
+                    onClick={() => {
+                      setQuote(null);
+                      textareaRef.current?.focus({ preventScroll: true });
+                    }}>
+                    <XIcon aria-hidden="true" />
+                  </Button>
+                </figure>
+              )}
+            </div>
+          </div>
         )}
         <PromptBar
-          className="prompt-bar--ana z-20"
+          className="prompt-bar--ana z-20 shrink-0"
+          radius={PROMPT_RADIUS}
           draft={value}
           setDraft={setDraft}
           inputRef={textareaRef}
@@ -301,7 +323,7 @@ export function Composer({
           maxRows={5}
         />
       </div>
-      <p role="status" className="mt-1 min-h-4 px-2 text-xs text-muted-foreground">
+      <p role="status" className="mt-1 min-h-4 shrink-0 px-2 text-xs text-muted-foreground">
         {!connected ? "연결 중 · 초안 저장됨" : sendState === "sending" ? "보내는 중…" :
           sendState === "failed" ? "전송 실패 · 다시 보내기" :
           voiceError ? "음성 인식을 시작하지 못했습니다. 마이크 권한과 브라우저 설정을 확인하세요." :
