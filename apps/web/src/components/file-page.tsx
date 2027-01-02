@@ -5,7 +5,7 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Markdown } from "@/components/markdown";
+import { MarkdownFile } from "@/components/markdown-file";
 import { SourceEditor } from "@/components/source-editor";
 import { useTabs } from "@/components/tabs";
 import { fileLanguage } from "@/lib/syntax";
@@ -163,7 +163,7 @@ export default function FilePage({ sessionId, path }: { sessionId: string; path:
         ) : content === undefined ? (
           !loadError && <p role="status" className="px-4 py-2 text-sm text-muted-foreground">파일 불러오는 중…</p>
         ) : !editing ? (
-          <div className="min-h-0 flex-1 overflow-auto px-6 py-5"><Markdown>{content}</Markdown></div>
+          <div className="min-h-0 flex-1 overflow-auto px-6 py-5"><MarkdownFile workspaceId={sessionId} path={path}>{content}</MarkdownFile></div>
         ) : (
           <SourceEditor key={editorKey} name={name} source={content} language={language} onChange={(text) => fileDrafts().edit(href, text)} onSave={() => void save()} />
         )}

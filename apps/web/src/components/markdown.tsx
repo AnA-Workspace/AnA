@@ -1,12 +1,13 @@
 "use client";
 
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, type ComponentProps } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { SyntaxText } from "@/components/syntax-text";
 import { useTabs } from "@/components/tabs";
 import { browserHref, isLoopback, previewLabel } from "@/lib/preview";
 import { fenceLanguage } from "@/lib/syntax";
+import { cn } from "@/lib/utils";
 
 function FenceText({ source, language }: { source: string; language: string | undefined }) {
   const [settled, setSettled] = useState(source);
@@ -19,9 +20,9 @@ function FenceText({ source, language }: { source: string; language: string | un
   return <SyntaxText source={source} language={settled === source ? language : undefined} />;
 }
 
-const CodeBlock: NonNullable<Components["pre"]> = ({ children, node }) => {
-  const code = node?.children[0];
-  const value = code?.type === "element" && code.tagName === "code" && code.children[0];
+export const CodeBlock: NonNullable<Components["pre"]> = ({ children, node }) => {
+  const code = node?.children.length === 1 ? node.children[0] : undefined;
+  const value = code?.type === "element" && code.tagName === "code" && code.children.length === 1 && code.children[0];
   const classes = code?.type === "element" ? code.properties.className : undefined;
   const label = Array.isArray(classes) ? classes.find((name) => typeof name === "string" && name.startsWith("language-")) : undefined;
   return (
@@ -34,6 +35,29 @@ const CodeBlock: NonNullable<Components["pre"]> = ({ children, node }) => {
   );
 };
 
+export function MarkdownLink({ href, className, ...props }: ComponentProps<"a">) {
+  const { open } = useTabs();
+  return (
+    <a
+      {...props}
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className={cn("underline underline-offset-4", className)}
+      onClick={(event) => {
+        // A link to this machine is something the agent just started,
+        // so it opens in a browser tab beside the conversation rather
+        // than in a window that buries it. Anything else is somebody
+        // else's site and still opens where the user expects.
+        if (!href || !isLoopback(href)) return;
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+        event.preventDefault();
+        open(browserHref(href), { title: previewLabel(href) });
+      }}
+    />
+  );
+}
+
 /** Agent replies are markdown — code fences, lists, tables — so they are
  *  rendered rather than shown as literal asterisks and backticks.
  *
@@ -44,33 +68,13 @@ const CodeBlock: NonNullable<Components["pre"]> = ({ children, node }) => {
  *  Memoized on the text: parsing is the expensive part of a transcript render,
  *  and without this every streamed token re-parsed every earlier reply too. */
 export const Markdown = memo(function Markdown({ children }: { children: string }) {
-  const { open } = useTabs();
   return (
     <div className="flex min-w-0 flex-col gap-3 text-base leading-[1.7] wrap-anywhere">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
           p: ({ children }) => <p className="whitespace-pre-wrap">{children}</p>,
-          a: ({ children, href }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="underline underline-offset-4"
-              onClick={(event) => {
-                // A link to this machine is something the agent just started,
-                // so it opens in a browser tab beside the conversation rather
-                // than in a window that buries it. Anything else is somebody
-                // else's site and still opens where the user expects.
-                if (!href || !isLoopback(href)) return;
-                if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
-                event.preventDefault();
-                open(browserHref(href), { title: previewLabel(href) });
-              }}
-            >
-              {children}
-            </a>
-          ),
+          a: ({ children, href }) => <MarkdownLink href={href}>{children}</MarkdownLink>,
           ul: ({ children }) => (
             <ul className="flex list-disc flex-col gap-1 pl-5">{children}</ul>
           ),

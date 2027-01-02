@@ -1,0 +1,38 @@
+/* Markdown file previews. Elements keep the attributes their author wrote
+   (align, width, colspan, …), so they are styled from here by tag. */
+@layer components {
+  .markdown-file {
+    display: flow-root;
+    /* Keeps the visually hidden footnote heading inside the scroll area. */
+    position: relative;
+  }
+  .markdown-file :where(p, div, ul, ol, dl, blockquote, details, pre, hr, h1, h2, h3, h4, h5, h6):not(:last-child) {
+    margin-bottom: 0.75rem;
+  }
+  .markdown-file :where(h1, h2, h3, h4, h5, h6) {
+    @apply font-heading leading-snug font-semibold;
+  }
+  .markdown-file :where(h1) { @apply text-xl; }
+  .markdown-file :where(h2, h3) { @apply text-lg; }
+  .markdown-file :where(ul) { @apply list-disc pl-5; }
+  .markdown-file :where(ol) { @apply list-decimal pl-5; }
+  .markdown-file :where(li + li, li > ul, li > ol) { margin-top: 0.25rem; }
+  .markdown-file :where(li.task-list-item) { list-style: none; }
+  .markdown-file :where(dt) { @apply font-semibold; }
+  .markdown-file :where(dd) { @apply pl-5; }
+  .markdown-file :where(a[href]) { @apply underline underline-offset-4; }
+  .markdown-file :where(blockquote) { @apply border-l-2 border-border pl-3 text-muted-foreground; }
+  .markdown-file :where(code, samp, tt) { @apply rounded bg-foreground/10 px-1 py-0.5 font-mono text-[0.85em]; }
+  .markdown-file :where(pre :is(code, samp, tt)) { @apply bg-transparent p-0 text-[13px]; }
+  .markdown-file :where(kbd) { @apply rounded border border-b-2 bg-muted px-1.5 py-0.5 text-[0.75em]; }
+  /* The reset makes images blocks, which ignore text alignment. */
+  .markdown-file :where(img) { display: inline-block; }
+  .markdown-file :where(summary) { @apply cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-ring; }
+  .markdown-file :where(details[open] > summary) { margin-bottom: 0.5rem; }
+  .markdown-file :where(table:not([width], [align])) { width: 100%; }
+  .markdown-file :where(thead) { @apply bg-muted; }
+  .markdown-file :where(th, td) { @apply border px-3 py-2; }
+  .markdown-file :where(th) { @apply min-w-24 font-semibold; }
+  .markdown-file :where(th:not([align] > *)) { @apply text-start; }
+  .markdown-file :where(td:not([valign], [valign] > *)) { @apply align-top; }
+}
