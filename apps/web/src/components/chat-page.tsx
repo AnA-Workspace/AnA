@@ -18,6 +18,7 @@ import { useTabs } from "@/components/tabs";
 import { agentHref } from "@/lib/workspace-routes";
 import { dev, type TaskState } from "@/lib/development";
 import { DelegationIsland } from "@/components/delegation-island";
+import { ChatStickyNote } from "@/components/chat-sticky-note";
 import { buildDelegation, type DelegationItem } from "@/lib/delegation";
 import { useWorkspaces } from "@/hooks/use-workspaces";
 import { publishWorkspaceChange } from "@/lib/workspace-changes";
@@ -417,6 +418,7 @@ export default function ChatPage({ sessionId }: { sessionId: string }) {
         )}
 
         {!workerBranch && <DelegationIsland delegation={delegation} onOpen={openDelegated} />}
+        <ChatStickyNote key={`note-${sessionId}`} sessionId={sessionId} />
 
           <MessageScroller className="min-h-0 flex-1">
             <MessageScrollerViewport ref={conversationViewport} style={{ scrollbarGutter: "stable both-edges" }} aria-label="대화 본문">
