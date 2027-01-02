@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ComponentProps } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentProps, type TouchEvent as ReactTouchEvent } from "react";
 import Link from "next/link";
 import { useTheme } from "next-themes";
 import {
@@ -10,7 +10,6 @@ import {
   ChevronDownIcon,
   ClockIcon,
   GitBranchIcon,
-  GripVerticalIcon,
   LockIcon,
   MoonIcon,
   PlusIcon,
@@ -64,6 +63,11 @@ import {
  *  above three rows is furniture. */
 const FILTER_THRESHOLD = 7;
 
+const LONG_PRESS_MS = 400;
+const TOUCH_SLOP = 8;
+
+type TouchPress = { id: string; x: number; y: number; timer: number; active: boolean; moved: boolean };
+
 /** Workspaces are what the user manages: one folder, one lead agent, one
  *  ongoing conversation. Selecting one opens its conversation — the workspace
  *  id *is* the thread id, so its CLI sessions, history and directory all line
@@ -88,6 +92,17 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
   const [dropHint, setDropHint] = useState<{ id: string; after: boolean } | null>(null);
   const [reorderingId, setReorderingId] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState("");
+  const touchPress = useRef<TouchPress | null>(null);
+  // React's touchmove listener is passive, so it cannot stop the list from
+  // scrolling once a long press has picked a project up.
+  const holdScroll = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    const hold = (event: TouchEvent) => {
+      if (touchPress.current?.active && event.cancelable) event.preventDefault();
+    };
+    node.addEventListener("touchmove", hold, { passive: false });
+    return () => node.removeEventListener("touchmove", hold);
+  }, []);
 
   const editing = workspaces?.find((item) => item.id === editingId);
   const selected = workspaces?.find((item) => item.id === workspaceId);
@@ -157,6 +172,69 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
     if (from < 0 || to < 0 || to >= slots.length) return;
     commitOrder(moveVisibleProject(orderedIds, slots, id, to), id, to);
   };
+  const isAfter = (menu: Element, y: number) => {
+    const rect = (menu.querySelector("[data-project-row]") ?? menu).getBoundingClientRect();
+    return y > rect.top + rect.height / 2;
+  };
+  const showDropHint = (next: { id: string; after: boolean } | null) =>
+    setDropHint((hint) => hint?.id === next?.id && hint?.after === next?.after ? hint : next);
+  const dropProject = (source: string, target: string, after: boolean) => {
+    const slots = groupFor(source).map((item) => item.id);
+    if (source === target || !slots.includes(source) || !slots.includes(target)) return;
+    const next = placeVisibleProject(orderedIds, slots, source, target, after);
+    const destination = next.filter((item) => slots.includes(item)).indexOf(source);
+    if (destination !== slots.indexOf(source)) commitOrder(next, source, destination);
+  };
+  const endDrag = () => {
+    setDragId(null);
+    setDropHint(null);
+  };
+
+  const cancelTouch = () => {
+    const press = touchPress.current;
+    if (!press) return;
+    window.clearTimeout(press.timer);
+    touchPress.current = null;
+    if (press.active) endDrag();
+  };
+  const startTouch = (event: ReactTouchEvent, id: string) => {
+    cancelTouch();
+    if (event.touches.length !== 1) return;
+    const { clientX: x, clientY: y } = event.touches[0];
+    const press: TouchPress = { id, x, y, active: false, moved: false, timer: window.setTimeout(() => {
+      press.active = true;
+      setReorderingId(null);
+      setDragId(id);
+    }, LONG_PRESS_MS) };
+    touchPress.current = press;
+  };
+  const touchTarget = (source: string, touch: { clientX: number; clientY: number }) => {
+    const menu = document.elementFromPoint(touch.clientX, touch.clientY)?.closest("[data-project-drop]");
+    const id = menu?.getAttribute("data-project-drop");
+    if (!menu || !id || id === source || !groupFor(source).some((item) => item.id === id)) return null;
+    return { id, after: isAfter(menu, touch.clientY) };
+  };
+  const moveTouch = (event: ReactTouchEvent) => {
+    const press = touchPress.current;
+    if (!press) return;
+    const touch = event.touches[0];
+    if (Math.hypot(touch.clientX - press.x, touch.clientY - press.y) > TOUCH_SLOP) press.moved = true;
+    if (press.active) showDropHint(press.moved ? touchTarget(press.id, touch) : null);
+    else if (press.moved) cancelTouch();
+  };
+  /** Releasing a long press in place opens the move buttons instead. */
+  const endTouch = (event: ReactTouchEvent) => {
+    const press = touchPress.current;
+    cancelTouch();
+    if (!press?.active) return;
+    event.preventDefault();
+    if (!press.moved) {
+      setReorderingId(press.id);
+      return;
+    }
+    const target = touchTarget(press.id, event.changedTouches[0]);
+    if (target) dropProject(press.id, target.id, target.after);
+  };
 
   const openAddedWorkspace = (workspace: Pick<WorkspaceSummary, "id" | "name" | "path" | "icon">) => {
     setAdding(false);
@@ -182,83 +260,67 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
     const index = group.findIndex((item) => item.id === project.id);
     const reordering = reorderingId === project.id;
     const dropPosition = dropHint?.id === project.id ? (dropHint.after ? "after" : "before") : undefined;
-    return <SidebarMenu key={project.id}>
+    const movable = group.length > 1;
+    const finishReordering = (row: Element | null) => {
+      row?.querySelector<HTMLButtonElement>("[data-sidebar=menu-button]")?.focus();
+      setReorderingId(null);
+    };
+    return <SidebarMenu key={project.id} data-project-drop={project.id}
+      className={cn(
+        "relative py-0.5",
+        dropPosition && "before:pointer-events-none before:absolute before:inset-x-0 before:z-10 before:h-0.5 before:rounded-full before:bg-sidebar-primary",
+        dropPosition === "before" && "before:-top-px",
+        dropPosition === "after" && "before:-bottom-px",
+      )}
+      onDragOver={(event) => {
+        if (!dragId || dragId === project.id || !group.some((item) => item.id === dragId)) return;
+        if (!event.dataTransfer.types.includes(PROJECT_ORDER_MIME)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "move";
+        showDropHint({ id: project.id, after: isAfter(event.currentTarget, event.clientY) });
+      }}
+      onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          setDropHint((hint) => hint?.id === project.id ? null : hint);
+        }
+      }}
+      onDrop={(event) => {
+        const source = event.dataTransfer.getData(PROJECT_ORDER_MIME);
+        if (!dragId || source !== dragId) return;
+        event.preventDefault();
+        event.stopPropagation();
+        endDrag();
+        dropProject(source, project.id, isAfter(event.currentTarget, event.clientY));
+      }}>
       <SidebarMenuItem
         className={cn(
           "flex items-center rounded-md",
           reordering && "max-md:flex-wrap",
           dragId === project.id && "opacity-50",
-          dropPosition === "before" && "shadow-[inset_0_2px_0_0_var(--color-sidebar-primary)]",
-          dropPosition === "after" && "shadow-[inset_0_-2px_0_0_var(--color-sidebar-primary)]",
         )}
         data-project-row={project.id}
         data-project-group={project.archived ? "archived" : "active"}
         data-dragging={dragId === project.id || undefined}
         data-drag-over={dropPosition}
-        onDragOver={(event) => {
-          if (!dragId || dragId === project.id || !group.some((item) => item.id === dragId)) return;
-          if (!event.dataTransfer.types.includes(PROJECT_ORDER_MIME)) return;
-          const rect = event.currentTarget.getBoundingClientRect();
-          const after = event.clientY > rect.top + rect.height / 2;
-          event.preventDefault();
-          event.stopPropagation();
-          event.dataTransfer.dropEffect = "move";
-          setDropHint((current) => current?.id === project.id && current.after === after
-            ? current : { id: project.id, after });
-        }}
-        onDragLeave={(event) => {
-          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
-            setDropHint((current) => current?.id === project.id ? null : current);
-          }
-        }}
-        onDrop={(event) => {
-          const source = event.dataTransfer.getData(PROJECT_ORDER_MIME);
-          if (!dragId || source !== dragId || source === project.id) return;
-          const slots = group.map((item) => item.id);
-          if (!slots.includes(source)) return;
-          const rect = event.currentTarget.getBoundingClientRect();
-          const after = event.clientY > rect.top + rect.height / 2;
-          event.preventDefault();
-          event.stopPropagation();
-          const next = placeVisibleProject(orderedIds, slots, source, project.id, after);
-          const destination = next.filter((item) => slots.includes(item)).indexOf(source);
-          setDragId(null);
-          setDropHint(null);
-          if (destination >= 0 && destination !== slots.indexOf(source)) {
-            commitOrder(next, source, destination);
-          }
-        }}
         onKeyDown={(event) => {
           if (event.key !== "Escape" || !reordering) return;
           event.preventDefault();
           event.stopPropagation();
-          event.currentTarget.querySelector<HTMLButtonElement>("[data-project-handle]")?.focus();
-          setReorderingId(null);
+          finishReordering(event.currentTarget);
         }}
       >
         <div data-project-target data-active={!project.archived && current?.id === project.id}
+          ref={holdScroll} draggable={movable}
           className={cn(
             "group/project flex min-w-0 flex-1 items-center rounded-md hover:bg-sidebar-accent data-[active=true]:bg-sidebar-accent",
+            movable && "select-none [-webkit-touch-callout:none]",
             reordering && "max-md:basis-full",
-          )}>
-        {group.length > 1 && <button type="button" draggable
-          aria-label={`${project.name} 순서 변경`} aria-pressed={reordering}
-          aria-keyshortcuts="ArrowUp ArrowDown" title="끌거나 방향키로 순서 변경"
-          data-project-handle={project.id} data-reordering={reordering || undefined}
-          className="group/handle workbench-touch relative grid size-7 shrink-0 cursor-grab place-items-center rounded text-muted-foreground opacity-0 hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/project:opacity-100 group-focus-within/project:opacity-100 pointer-coarse:opacity-100 max-md:opacity-100 data-[reordering]:opacity-100 active:cursor-grabbing"
-          onClick={(event) => {
-            event.stopPropagation();
-            setReorderingId((current) => current === project.id ? null : project.id);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-              event.preventDefault();
-              event.stopPropagation();
-              moveStep(project.id, event.key === "ArrowUp" ? -1 : 1);
-            }
-          }}
+          )}
           onDragStart={(event) => {
             event.stopPropagation();
+            // Touch has its own long press; the browser's would compete with it.
+            if (touchPress.current) return event.preventDefault();
             setReorderingId(null);
             setDragId(project.id);
             event.dataTransfer.effectAllowed = "move";
@@ -266,11 +328,19 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
           }}
           onDragEnd={(event) => {
             event.stopPropagation();
-            setDragId(null);
-            setDropHint(null);
+            endDrag();
+          }}
+          onTouchStart={movable ? (event) => startTouch(event, project.id) : undefined}
+          onTouchMove={moveTouch}
+          onTouchEnd={endTouch}
+          onTouchCancel={cancelTouch}
+          onContextMenu={(event) => { if (touchPress.current) event.preventDefault(); }}
+          onKeyDown={(event) => {
+            if (!movable || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+            event.preventDefault();
+            event.stopPropagation();
+            moveStep(project.id, event.key === "ArrowUp" ? -1 : 1);
           }}>
-          <GripVerticalIcon aria-hidden="true" className="size-3.5" strokeWidth={1.5} />
-        </button>}
         <button type="button" aria-label={`${project.name} 브랜치`} aria-expanded={showBranches}
           className="group/disclosure workbench-touch relative grid size-7 shrink-0 place-items-center rounded text-muted-foreground hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setExpanded((value) => ({ ...value, [project.id]: !showBranches }))}>
@@ -282,16 +352,18 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
         <SidebarMenuButton
           isActive={!project.archived && current?.id === project.id}
           aria-current={!project.archived && current?.id === project.id ? "page" : undefined}
+          aria-keyshortcuts={movable ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
           onClick={() => {
+            setReorderingId(null);
             setExpanded((value) => ({ ...value, [project.id]: true }));
             onOpenWorkspace(project);
           }}
-          title={project.path}
+          title={movable ? `${project.path}\n끌거나 Alt+↑/↓로 순서 변경` : project.path}
         >
           <span className="truncate">{project.name}</span>
         </SidebarMenuButton>
         </div>
-        {reordering && group.length > 1 ? (
+        {reordering && movable ? (
           <div role="group" aria-label={`${project.name} 순서 변경`} className="flex shrink-0 items-center gap-0.5 pr-1 max-md:basis-full max-md:justify-end max-md:gap-2">
             <button type="button" aria-label={`${project.name} 위로`} title="위로" aria-disabled={index <= 0}
               onClick={(event) => { event.stopPropagation(); moveStep(project.id, -1); }}
@@ -302,6 +374,10 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
               onClick={(event) => { event.stopPropagation(); moveStep(project.id, 1); }}
               className="workbench-touch grid size-7 place-items-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-disabled:opacity-40">
               <ArrowDownIcon aria-hidden="true" className="size-3.5" strokeWidth={1.5} />
+            </button>
+            <button type="button" onClick={(event) => finishReordering(event.currentTarget.closest("[data-project-row]"))}
+              className="workbench-touch h-7 rounded px-2 text-xs text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+              완료
             </button>
           </div>
         ) : (
@@ -423,7 +499,7 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
                 모두 보관함에 있음
               </p>
             ) : (
-              <div className="flex flex-col gap-1">
+              <div className="flex flex-col">
                 {active.map((project) => projectRows(project, active))}
               </div>
             )}
@@ -454,7 +530,7 @@ export function SessionSidebar({ usage }: { usage?: ComponentProps<typeof UsageB
               </button>
 
               {archiveExpanded && (
-                <div className="flex flex-col gap-1 pt-1">
+                <div className="flex flex-col pt-1">
                   {archived.map((project) => projectRows(project, archived))}
                 </div>
               )}
