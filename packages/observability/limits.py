@@ -386,6 +386,11 @@ class UsageTracker:
         if changed:
             self._persist_reported()
 
+    def forget_reported(self, agent: str) -> None:
+        """Drops figures that belong to an account no longer in use."""
+        if self._reported.pop(agent, None) is not None:
+            self._persist_reported()
+
     def _persist_reported(self) -> None:
         """Survives a restart; never fails a turn. Written the same way as the
         manual estimates — temp file then replace — so a crash mid-write

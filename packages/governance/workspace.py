@@ -16,6 +16,8 @@ import shlex
 from pathlib import Path
 from typing import Iterable, Optional
 
+from packages.governance.codex_accounts import account_storage
+
 # Patch contents are data. Only file headers name paths the patch will touch.
 _PATCH_BLOCK_RE = re.compile(r"(?ms)^\*\*\* Begin Patch\s*\n.*?^\*\*\* End Patch[^\n]*")
 _PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
@@ -217,6 +219,9 @@ def escaping_paths(
         candidate = _normalize(raw)
         if not os.path.isabs(candidate):
             continue  # relative paths resolve inside the working directory
+        if Path(candidate).is_relative_to(account_storage()):
+            escaping.append(candidate)
+            continue
         if is_ignored_system_path(candidate) or any(
             candidate == prefix or candidate.startswith(prefix + os.sep)
             for prefix in allowed_prefixes

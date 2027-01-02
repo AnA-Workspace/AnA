@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from packages.governance.codex_accounts import account_storage
 from packages.orchestrator.workspaces import get_workspace
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/files")
@@ -43,6 +44,8 @@ async def _location(request: Request, workspace_id: str, relative: str) -> tuple
         raise HTTPException(400, "symbolic links cannot be opened")
     if not target.resolve().is_relative_to(root):
         raise HTTPException(400, "file path escapes workspace")
+    if target.is_relative_to(account_storage().resolve()):
+        raise HTTPException(404, "file not found")
     return root, target
 
 
@@ -134,8 +137,10 @@ async def list_files(request: Request, workspace_id: str, path: str = "") -> dic
         "/".join(name.split("/")[:index])
         for name in changes for index in range(1, len(name.split("/")))
     }
+    account_root = account_storage().resolve()
     children = [child for child in directory.iterdir()
-                if child.name != ".git" and not child.name.startswith(_INTERNAL_PREFIXES) and not child.is_symlink()]
+                if child.name != ".git" and not child.name.startswith(_INTERNAL_PREFIXES)
+                and not child.is_symlink() and child != account_root]
     ignored = _git_ignored(root, [child.relative_to(root).as_posix() for child in children]) if git else {}
     entries = []
     for child in children:
@@ -246,9 +251,9 @@ class FileMove(BaseModel):
 
 
 async def _mutation_path(request: Request, workspace_id: str, path: str):
-    root, _ = await _location(request, workspace_id, path)
+    root, target = await _location(request, workspace_id, path)
     parts = tuple(path.split("/"))
-    if any(part in ("", ".", "..", ".ana") for part in parts):
+    if any(part in ("", ".", "..", ".ana") for part in parts) or account_storage().resolve().is_relative_to(target):
         raise HTTPException(400, "invalid file path")
     return root, parts
 

@@ -142,7 +142,9 @@ from packages.governance.cli_config import (
     prepare_kimi_home,
     prepare_opencode_home,
     write_claude_settings,
+    write_codex_hooks,
 )
+from packages.governance.codex_accounts import OVERRIDING_ENV, CodexAccounts, is_current
 from packages.governance.secrets import load_secrets
 from packages.governance.subagent_scope import Scope, with_instructions
 from packages.mcp.wiring import (
@@ -340,16 +342,25 @@ def build_codex_adapter(
     env["ANA_GATE_ROLE"] = role
     env.update((scope or Scope()).to_env())
     sandbox = default_codex_sandbox_from_settings()
-    hooks_enabled = False
-    if gate_token is not None and gate_enabled():
-        codex_home = prepare_codex_home(
-            os.path.join(ANA_STATE_DIR, "codex_home"),
+    hooks_enabled = gate_token is not None and gate_enabled()
+    # Read once: the login, the sessions and the container all follow from it.
+    account = CodexAccounts(ANA_STATE_DIR).active()
+    if account.managed:
+        for name in OVERRIDING_ENV:
+            env.pop(name, None)
+        env["CODEX_HOME"] = str(account.home)
+        # A missing home is not recreated; the run reports it instead.
+        if hooks_enabled and not account.problem():
+            write_codex_hooks(account.home, python_executable=sys.executable)
+    elif hooks_enabled:
+        env["CODEX_HOME"] = str(prepare_codex_home(
+            account.home,
             CODEX_SOURCE_HOME,
             python_executable=sys.executable,
-        )
+        ))
+    if hooks_enabled:
         env = with_gate(env, CONTAINER_GATE_URL if command_prefix else GATE_URL, gate_token)
-        env["CODEX_HOME"] = str(codex_home)
-        hooks_enabled = True
+    command_prefix = _with_codex_home(command_prefix, account.home)
     mcp_args, mcp_servers = codex_mcp(
         role,
         env=env,
@@ -368,7 +379,22 @@ def build_codex_adapter(
             with_catalog(system_prompt_for("codex", role), role, mcp_servers), scope
         ),
         mcp_args=mcp_args,
+        account=account,
     )
+
+
+def _with_codex_home(command_prefix: Optional[list], home: Path) -> Optional[list]:
+    """`docker exec` inherits nothing, so the home travels in its arguments —
+    replaced, because a rebuilt adapter reuses the previous one's prefix."""
+    if not command_prefix or command_prefix[:2] != ["docker", "exec"]:
+        return command_prefix
+    prefix = list(command_prefix)
+    for index, part in enumerate(prefix):
+        if part.startswith("CODEX_HOME=") and prefix[index - 1] == "-e":
+            del prefix[index - 1:index + 1]
+            break
+    prefix[-1:-1] = ["-e", f"CODEX_HOME={home}"]
+    return prefix
 
 
 def _drop_finished_workers(adapters: dict) -> None:
@@ -1238,7 +1264,6 @@ async def _build_runner(
                             "ANA_GATE_URL": CONTAINER_GATE_URL,
                             "ANA_GATE_TOKEN": gate_session.token,
                             "ANA_GATE_ROLE": role,
-                            "CODEX_HOME": os.path.join(ANA_STATE_DIR, "codex_home"),
                         },
                     )
                     if container_spec is not None
@@ -1382,6 +1407,13 @@ async def _build_runner(
             adapters[f"claude/{auth_mode}"] = extra
             return extra
         chosen = adapters.get(agent)
+        if agent == "codex" and chosen is not None and not is_current(chosen):
+            # Another account was selected. A run still ending keeps its own
+            # login, and stays tracked so closing the runner terminates it.
+            process = getattr(chosen, "_process", None)
+            if process is not None and process.returncode is None:
+                adapters[f"worker/codex/{uuid.uuid4().hex[:8]}"] = chosen
+            chosen = None
         if chosen is None:
             # Settings can re-enable a CLI while this runner is still alive.
             # Build the newly enabled CLI with its own adapter.
@@ -1398,7 +1430,6 @@ async def _build_runner(
                             "ANA_GATE_URL": CONTAINER_GATE_URL,
                             "ANA_GATE_TOKEN": gate_session.token,
                             "ANA_GATE_ROLE": role,
-                            "CODEX_HOME": os.path.join(ANA_STATE_DIR, "codex_home"),
                         }) if container_spec is not None else None
                     ),
                 )
