@@ -17,6 +17,7 @@ import {
   crosshairCursor, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, rectangularSelection,
   tooltips, type Command,
 } from "@codemirror/view";
+import { indentGuides } from "./indent-guides";
 import { editorTheme } from "./theme";
 
 const phrases = {
@@ -111,7 +112,7 @@ export const editorSetup = (source: string, filename: string): Extension => [
   editorTheme,
   EditorState.phrases.of(phrases),
   EditorState.allowMultipleSelections.of(true),
-  indentUnit.of(indentation(source, filename)),
+  indentUnit.of(indentation(source, filename)), indentGuides,
   lintGutter(), lineNumbers(), foldGutter(), codeFolding(), highlightActiveLineGutter(),
   history(), drawSelection(), indentOnInput(), bracketMatching(), closeBrackets(),
   rectangularSelection(), crosshairCursor(), highlightActiveLine(), highlightSelectionMatches(),
